@@ -13,6 +13,8 @@
  *
  * Source #1: the Dawn Progress Journal (https://dawnstudio.app/changelog.md),
  * the canon of "what shipped" ("if it is not in the journal, it did not ship").
+ * Source #2: the Dawn product registry (https://dawnstudio.app/products.json),
+ * "the one canon of what Dawn has" — every product's name, status and blurb.
  *
  * Plain script, no build, no dependencies. window.OpenCanon in the browser,
  * module.exports for node test.js.
@@ -26,8 +28,45 @@
       url: 'https://dawnstudio.app/changelog.md',
       owner: 'dawn-studio (hectorchanht/dawn-studio, changelog.md)',
       parse: parseJournal
+    },
+    registry: {
+      id: 'registry',
+      url: 'https://dawnstudio.app/products.json',
+      owner: 'dawn-studio (hectorchanht/dawn-studio, products.json, generated shelves via shelf.py)',
+      parse: parseRegistry
     }
   };
+
+  var REG_FIELDS = ['slug', 'name', 'status', 'descEn', 'descZh'];
+
+  // products.json → { count, statuses, products:[{slug,name,status,url,descEn,descZh}] }.
+  // Strict: any product missing a field, or carrying a status the registry itself
+  // does not define, is a format change — throw so CI goes red, never guess.
+  function parseRegistry(text) {
+    var d;
+    try { d = typeof text === 'string' ? JSON.parse(text) : text; } catch (e) { throw new Error('registry: not JSON — source format changed?'); }
+    if (!d || typeof d !== 'object' || !Array.isArray(d.products) || !d.statuses || typeof d.statuses !== 'object')
+      throw new Error('registry: no products[] / statuses{} — source format changed?');
+    if (!d.products.length) throw new Error('registry: products[] is empty — source format changed?');
+    var seen = {};
+    var products = d.products.map(function (p, i) {
+      REG_FIELDS.forEach(function (f) {
+        if (!p || typeof p[f] !== 'string' || !p[f]) throw new Error('registry: product #' + i + ' has no ' + f + ' — source format changed?');
+      });
+      if (!Object.prototype.hasOwnProperty.call(d.statuses, p.status)) throw new Error('registry: ' + p.slug + ' has unknown status "' + p.status + '"');
+      if (seen[p.slug]) throw new Error('registry: duplicate slug ' + p.slug);
+      seen[p.slug] = 1;
+      return { slug: p.slug, name: p.name, status: p.status, url: p.url || null, descEn: p.descEn, descZh: p.descZh };
+    });
+    return { count: products.length, statuses: d.statuses, products: products };
+  }
+
+  // One product out of a parsed registry, or null (the caller must show "no entry", not invent one).
+  function product(value, slug) {
+    if (!value || !Array.isArray(value.products)) return null;
+    for (var i = 0; i < value.products.length; i++) if (value.products[i].slug === slug) return value.products[i];
+    return null;
+  }
 
   // "## 2026-11-30 — Title" → { date, title }. Newest first, as the journal writes it.
   function parseJournal(md) {
@@ -72,7 +111,7 @@
       .then(function (r) { clearTimeout(timer); return r; });
   }
 
-  var api = { SOURCES: SOURCES, parseJournal: parseJournal, read: read };
+  var api = { SOURCES: SOURCES, parseJournal: parseJournal, parseRegistry: parseRegistry, product: product, read: read };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.OpenCanon = api;
 })(typeof window !== 'undefined' ? window : this);
