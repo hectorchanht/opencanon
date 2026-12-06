@@ -1,0 +1,56 @@
+# OpenCanon — Founding Brief
+
+Filed 2026-12-06. Live home: https://opencanon.dawnstudio.app/ (its STATUS section links here).
+Source of the goal: the founding page (END GOAL / ROADMAP / STATUS, live since 2026-11-24) and the OpenCanon seed (2026-11-21).
+
+## 1. End goal
+
+AI infrastructure for the People: a Canon-grade personal canon brain anyone can run — the canonical store every surface reads from, with no single platform holding the kill switch, and a free base forever.
+
+## 2. The problem, from first principles
+
+- **Base fact.** Everyone who works with AI ends up with knowledge scattered across notes apps, chats, docs and repos. Each copy drifts. Nobody can say which copy is true. Two canons = no canon.
+- **Real cost.** Every surface (a site, an agent, a CLI) that keeps its own copy pays to keep it in sync, and still goes stale. One store that every surface *reads* removes that cost.
+- **Hard constraints.** The private canon (Hector's Dawn vault, the `dawn-ai` repo) lives on his own machines. It must stay there (assets live on the owner's machines). A public page is static and has no server, so it can never read private data, and it must not try.
+- **Incentive.** The store is useful only if it is trusted, and it is trusted only if every value it shows can be traced to its one owner, and failure is shown as failure.
+
+## 3. Name — through the Name Canon process
+
+Method (Dawn Name Canon, 正名錄): many candidates, scored on (1) understood on sight, (2) short, (3) survives being said aloud, (4) no collision with a big existing brand or product. Non-winners become the SEO alias set.
+
+| Candidate | On sight | Short | Spoken | Collision | Notes |
+|---|---|---|---|---|---|
+| **OpenCanon** | ✅ "the open canon" | ✅ 9 | ✅ | ✅ none found (web search 2026-12-06: no software project of that name; nearest is openCanvas, a paint app) | Fits the Open* family; domain, registry entry and page already live |
+| OpenBrain | ✅ | ✅ | ✅ | ⚠️ generic, crowded "second brain" space | loses the "one true copy" meaning |
+| OpenVault | ✅ | ✅ | ✅ | ⚠️ collides with HashiCorp Vault / OpenBao space | reads as a secrets store |
+| CanonBase | ⚠️ | ✅ | ✅ | ✅ | breaks the Open* family pattern |
+| OpenLedger | ✅ | ✅ | ✅ | ❌ existing crypto brands | wrong meaning (money) |
+| Canonry | ❌ | ✅ | ⚠️ | ✅ | obscure word |
+
+**Decision: OpenCanon** — confirmed (canonisation confirms more often than it replaces). The working name becomes the formal name; no rename, no new domain.
+**SEO aliases:** open canon, personal canon brain, canon store, canonical database for everyone, 正史腦, OpenBrain, OpenVault.
+
+## 4. First slice (shipped 2026-12-06)
+
+**Spec:** a read-only personal canon store backed by the existing Dawn canon, proven by one surface (the OpenCanon page) reading a live value from it.
+
+- **Store:** `canon.js` — one module, a registry of sources, `read(id)` → `{ ok, value, url, fetchedAt }` or `{ ok:false, error }`. It never writes, never caches a private copy, never invents a value, never rejects (failure is a value the surface must render).
+- **Backing source #1:** the Dawn Progress Journal, `https://dawnstudio.app/changelog.md` — the canon of what shipped (owner: `hectorchanht/dawn-studio`). It is the public face of the Dawn canon, served with `access-control-allow-origin: *`, so a browser can read it directly. OpenCanon owns no copy of it.
+- **Why not the vault directly:** the vault and `dawn-ai` are private and on the owner's machines; a public page reading them would either leak them or need a server that copies them. Both break the rules above. Private sources come later, on the owner's own machine (roadmap step 5).
+- **Surface:** the page's "Live from the canon" card fetches the journal on every load and shows the latest entry, the entry count, the source URL and the read time. States: loading (skeleton), live, unreachable (shows the error and a "Read again" button; no stale or invented value).
+- **Tests (`node test.js`, CI on push + daily):** parser, every failure path of `read` (HTTP error, timeout, fetch throws, source format changed), page wiring (store loaded before use, every i18n key in EN + 繁中, STATUS links this brief), and a **live seam test** (`node test.js --live`) that reads the real journal and fails if it cannot be parsed — so a format change upstream turns CI red instead of silently blanking the card.
+
+## 5. Roadmap
+
+1. Founding brief + read-only store, one surface reading a live value — **shipped 2026-12-06**.
+2. Second public source: the Dawn product registry (`products.json`), read the same way once it is published on dawnstudio.app (it exists only as unpublished work today). The page then shows its own status from the registry instead of hard-coded text.
+3. JS API: the read client as a package any Dawn site can import (one client, not a copy per site).
+4. CLI and MCP read surfaces over the same store.
+5. Private sources on the owner's own machine (offline-first; the vault), then gated writes (capture → distill → enrich → merge/dedupe → gate).
+
+## 6. Dawn Platform Sync check (doctrine 2026-11-19)
+
+1. **Shared layer:** ✅ reads Dawn's shared public canon on dawnstudio.app; page keeps the shared Dawn chrome and Dawn Analytics module. ⚠️ the read client is still a per-site file until step 3.
+2. **No stale copies:** ✅ one owner per fact (the journal); OpenCanon only reads, never copies, and shows failure instead of a stale value.
+3. **Bridges named:** dawn-studio (journal, next: registry); OpenVehicle (citations), OpenOracle (public face), DawnGlance (form) will read from OpenCanon once step 3 ships.
+4. **Rebuildable:** ✅ plain script, no build, no dependencies; anyone can rebuild it from this repo. Dawn's edge is the canon behind it, not the reader.
