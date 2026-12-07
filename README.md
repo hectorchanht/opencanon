@@ -55,5 +55,5 @@ Consumers today: OpenCanon's own page (`/v1/canon.js`), and OpenVehicle (https:/
 - The live run also fails if the registry loses OpenCanon's own entry.
 - The store exposes no write API in this slice; the MCP server has no write tool.
 - The CLI exits 1 with the error on every failure path (HTTP error, fetch throws, format change, timeout, no such product); the MCP tools answer `isError` on the same paths. Both read through `v1/canon.js` and hold no parser.
-- Live (CI, push + daily): the deployed `/mcp` serves the pushed commit and answers `tools/list` + `tools/call`; the CLI and `npx github:hectorchanht/opencanon#<commit>` read the real registry.
+- Live (CI, push + daily): the deployed `/mcp` serves the pushed commit and answers `tools/list` + `tools/call`; the CLI and `npx github:hectorchanht/opencanon` (clean cache, must install the pushed commit) read the real registry.
 - Every page string exists in EN and 繁中; static text matches EN; STATUS links the brief.

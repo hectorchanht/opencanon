@@ -312,14 +312,17 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     const lc = spawnSync(process.execPath, [path.join(__dirname, 'bin/opencanon.js'), 'product', 'opencanon'], { encoding: 'utf8', env: Object.assign({}, process.env, { OPENCANON_TIMEOUT_MS: '15000' }), timeout: 30000 });
     let lcj = null; try { lcj = JSON.parse(lc.stdout); } catch (e) {}
     ok(lc.status === 0 && lcj && lcj.product.slug === 'opencanon', 'LIVE: CLI product opencanon → exit 0 + live entry — ' + lc.stderr.trim());
-    // npx from GitHub: what a stranger types. Pinned to this commit in CI (GITHUB_SHA), main otherwise.
-    const ref = sha || 'main';
+    // npx from GitHub: exactly what a stranger types (no ref = the default branch). Not pinned with
+    // #<full sha>: npm 10 then takes its git-clone path and fails ("GitFetcher requires an Arborist
+    // constructor") although the package is fine. In CI the npm log must show the tarball of this commit.
     const ncache = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-npx-')); // fresh cache: never a stale install
-    const nx = spawnSync('npm', ['exec', '--yes', '--package=github:hectorchanht/opencanon#' + ref, '--', 'opencanon', 'read', 'registry'],
-      { encoding: 'utf8', timeout: 180000, cwd: ncache, env: Object.assign({}, process.env, { npm_config_cache: ncache, OPENCANON_TIMEOUT_MS: '15000' }) });
+    const nx = spawnSync('npm', ['exec', '--yes', '--package=github:hectorchanht/opencanon', '--', 'opencanon', 'read', 'registry'],
+      { encoding: 'utf8', timeout: 180000, cwd: ncache, env: Object.assign({}, process.env, { npm_config_cache: ncache, npm_config_loglevel: 'http', OPENCANON_TIMEOUT_MS: '15000' }) });
+    const nlog = nx.stderr || '';
     fs.rmSync(ncache, { recursive: true, force: true });
     let nxj = null; try { nxj = JSON.parse(nx.stdout); } catch (e) {}
-    ok(nx.status === 0 && nxj && nxj.ok && !!C.product(nxj.value, 'opencanon'), 'LIVE: npx github:hectorchanht/opencanon#' + ref.slice(0, 7) + ' read registry → exit 0 + live registry — ' + (nx.stderr || '').trim().split('\n').slice(-2).join(' | '));
+    ok(nx.status === 0 && nxj && nxj.ok && !!C.product(nxj.value, 'opencanon'), 'LIVE: npx github:hectorchanht/opencanon read registry → exit 0 + live registry — ' + nlog.trim().split('\n').slice(-2).join(' | '));
+    if (sha) ok(nlog.includes('codeload.github.com/hectorchanht/opencanon/tar.gz/' + sha), 'LIVE: npx github:hectorchanht/opencanon installed this commit (' + sha.slice(0, 7) + ')');
 
     // --- LIVE sibling seam: each consumer still reads through the shared client ---
     for (const c of CONSUMERS) {
