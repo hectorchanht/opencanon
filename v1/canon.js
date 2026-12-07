@@ -19,10 +19,17 @@
  * ONE client for every Dawn site (step 3), served at a stable, versioned URL:
  *   classic script  https://opencanon.dawnstudio.app/v1/canon.js   -> globalThis.OpenCanon
  *   ES module       https://opencanon.dawnstudio.app/v1/canon.mjs  -> import { read, product } ...
- *   Node / bundlers npm i github:hectorchanht/opencanon#v1.0.0    -> require('opencanon') / import
+ *   Node / bundlers npm i github:hectorchanht/opencanon#v1.1.0    -> require('opencanon') / import
  * /v1/ only ever gets contract-compatible changes (same never-reject / never-invent
  * contract, same names); a breaking change ships as /v2/ beside it. Do not copy this
  * file into another site — import it, so every site reads through one client.
+ *
+ * Private sources (step 5): a source of kind "file" lives on the owner's own machine.
+ * It is NEVER in SOURCES (public) — the local surfaces (CLI, stdio MCP) pass it per call
+ * as opts.sources[id] = { id, kind:'file', path, url, format } together with
+ * opts.readFile(path) → Promise<string>. It is parsed by the same PARSERS, under the same
+ * never-reject / never-invent contract, with no network. Without opts.readFile (a browser,
+ * the public /mcp) a private source cannot be read at all.
  *
  * Plain script, no build, no dependencies. Sets globalThis.OpenCanon everywhere
  * (canon.mjs re-exports it) and module.exports under CommonJS.
@@ -92,34 +99,79 @@
     return { count: entries.length, latest: latest };
   }
 
+  // A JSONL event ledger (e.g. dawn-ai ledger/rule-ledger.jsonl): one JSON object per line,
+  // each with ts (a date), rule_id and event. → { count, rules, events:{event:n}, latest:{ts,rule_id,event} }.
+  // Only counts + the latest event's ids are returned, never free-text fields (notes stay in the file).
+  // Strict: a non-JSON line or a missing field is a format change — throw, never skip silently.
+  function parseLedger(text) {
+    if (typeof text !== 'string') throw new Error('ledger: not text');
+    var lines = text.split(/\r?\n/), n = 0, rules = {}, events = {}, latest = null, latestT = -Infinity;
+    for (var i = 0; i < lines.length; i++) {
+      if (!lines[i].trim()) continue;
+      var e;
+      try { e = JSON.parse(lines[i]); } catch (x) { throw new Error('ledger: line ' + (i + 1) + ' is not JSON — source format changed?'); }
+      ['ts', 'rule_id', 'event'].forEach(function (f) {
+        if (!e || typeof e[f] !== 'string' || !e[f]) throw new Error('ledger: line ' + (i + 1) + ' has no ' + f + ' — source format changed?');
+      });
+      var t = Date.parse(e.ts);
+      if (isNaN(t)) throw new Error('ledger: line ' + (i + 1) + ' has an unreadable ts — source format changed?');
+      n++; rules[e.rule_id] = 1; events[e.event] = (events[e.event] || 0) + 1;
+      if (t >= latestT) { latestT = t; latest = { ts: e.ts, rule_id: e.rule_id, event: e.event }; } // append-only: a later line wins a tie
+    }
+    if (!n) throw new Error('ledger: no entries — source format changed?');
+    return { count: n, rules: Object.keys(rules).length, events: events, latest: latest };
+  }
+
+  // The formats a source can declare. Public sources name their parser directly; a private
+  // source names a format, so the parsing always happens here, in the one client.
+  var PARSERS = { journal: parseJournal, registry: parseRegistry, ledger: parseLedger };
+  var has = function (o, k) { return !!o && Object.prototype.hasOwnProperty.call(o, k); };
+
   // read(id) → Promise<{ ok:true, source, url, fetchedAt, value } | { ok:false, source, url, error }>
   // Never rejects: a failure is a value the caller has to render.
+  // opts: { fetch, timeoutMs } for public sources; { sources, readFile, timeoutMs } adds the owner's
+  // private file sources (a public id always wins: a private source can never shadow a public one).
   function read(id, opts) {
     opts = opts || {};
-    var src = SOURCES[id];
+    var src = has(SOURCES, id) ? SOURCES[id] : has(opts.sources, id) ? opts.sources[id] : null;
     if (!src) return Promise.resolve({ ok: false, source: id, url: null, error: 'unknown source' });
-    var fetchImpl = opts.fetch || (typeof fetch === 'function' ? fetch : null);
+    var file = src.kind === 'file';
+    var parse = file ? (has(PARSERS, src.format) ? PARSERS[src.format] : null) : src.parse;
+    var url = file ? (src.url || null) : src.url;
+    if (!parse) return Promise.resolve({ ok: false, source: id, url: url, error: 'unknown format "' + src.format + '"' });
     var timeoutMs = opts.timeoutMs || 8000;
-    if (!fetchImpl) return Promise.resolve({ ok: false, source: id, url: src.url, error: 'no fetch available' });
+    var load;
+    if (file) {
+      if (typeof opts.readFile !== 'function') return Promise.resolve({ ok: false, source: id, url: url, error: 'private source: readable only on its owner\'s machine (no file reader here)' });
+      if (typeof src.path !== 'string' || !src.path) return Promise.resolve({ ok: false, source: id, url: url, error: 'private source has no path' });
+      load = function () { return opts.readFile(src.path); }; // offline: no network on this path
+    } else {
+      var fetchImpl = opts.fetch || (typeof fetch === 'function' ? fetch : null);
+      if (!fetchImpl) return Promise.resolve({ ok: false, source: id, url: url, error: 'no fetch available' });
+      load = function () {
+        return Promise.resolve(fetchImpl(src.url, { cache: 'no-store' })).then(function (res) {
+          if (!res || !res.ok) throw new Error('HTTP ' + (res && res.status));
+          return res.text();
+        });
+      };
+    }
     var timer;
     var timeout = new Promise(function (_, reject) {
       timer = setTimeout(function () { reject(new Error('timed out after ' + timeoutMs + ' ms')); }, timeoutMs);
     });
     var work = Promise.resolve()
-      .then(function () { return fetchImpl(src.url, { cache: 'no-store' }); })
-      .then(function (res) {
-        if (!res || !res.ok) throw new Error('HTTP ' + (res && res.status));
-        return res.text();
-      })
+      .then(load)
       .then(function (text) {
-        return { ok: true, source: id, url: src.url, fetchedAt: new Date().toISOString(), value: src.parse(text) };
+        var r = { ok: true, source: id, url: url, fetchedAt: new Date().toISOString(), value: parse(text) };
+        if (file) r.private = true;
+        return r;
       });
     return Promise.race([work, timeout])
-      .catch(function (e) { return { ok: false, source: id, url: src.url, error: String(e && e.message || e) }; })
+      .catch(function (e) { var f = { ok: false, source: id, url: url, error: String(e && e.message || e) }; if (file) f.private = true; return f; })
       .then(function (r) { clearTimeout(timer); return r; });
   }
 
-  var api = { version: '1.0.0', SOURCES: SOURCES, parseJournal: parseJournal, parseRegistry: parseRegistry, product: product, read: read };
+  var api = { version: '1.1.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, product: product, read: read };
   if (root) root.OpenCanon = api;
   if (typeof module !== 'undefined' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : typeof self !== 'undefined' ? self : this);

@@ -16,28 +16,39 @@ var C = require('../v1/canon.js');
 var PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 var SOURCE_IDS = Object.keys(C.SOURCES);
 var RO = { readOnlyHint: true, openWorldHint: true, idempotentHint: true, destructiveHint: false };
-var TOOLS = [
-  { name: 'read_source',
-    title: 'Read a Dawn canon source',
-    description: 'Read one public Dawn canon source live and return its parsed value: "journal" (the Dawn Progress ' +
-      'Journal, the canon of what shipped: entry count + latest entry) or "registry" (the Dawn product registry, the ' +
-      'canon of what Dawn has: every product with status and description). Returns { ok, source, url, fetchedAt, value } ' +
-      'or, when the source is unreachable or its format changed, isError with { ok:false, error } — never a cached or ' +
-      'invented value.',
-    inputSchema: { type: 'object', properties: {
-      id: { type: 'string', enum: SOURCE_IDS, description: 'Source id: ' + SOURCE_IDS.join(' or ') + '.' } },
-      required: ['id'], additionalProperties: false },
-    annotations: RO },
-  { name: 'get_product',
-    title: 'Get one Dawn product from the registry',
-    description: 'Read the Dawn product registry live and return one product by slug (e.g. "opencanon", ' +
-      '"openvehicle"): name, status, what that status means, url, English + Chinese description. A slug the registry ' +
-      'does not hold is isError "no entry" (never invented); an unreachable registry is isError with the error.',
-    inputSchema: { type: 'object', properties: {
-      slug: { type: 'string', description: 'Product slug as written in https://dawnstudio.app/products.json.' } },
-      required: ['slug'], additionalProperties: false },
-    annotations: RO }
-];
+var has = function (o, k) { return !!o && Object.prototype.hasOwnProperty.call(o, k); };
+
+// The tool list for a set of source ids. The public /mcp only ever builds it from C.SOURCES;
+// the local stdio server (surfaces/local.js) adds the owner's private ids.
+function tools(privateIds) {
+  privateIds = privateIds || [];
+  var ids = SOURCE_IDS.concat(privateIds);
+  var priv = privateIds.length ? ' On this machine also the owner\'s private sources: ' + privateIds.map(function (i) { return '"' + i + '"'; }).join(', ') +
+    ' (read from local files, offline; private: true in the result).' : '';
+  return [
+    { name: 'read_source',
+      title: 'Read a Dawn canon source',
+      description: 'Read one public Dawn canon source live and return its parsed value: "journal" (the Dawn Progress ' +
+        'Journal, the canon of what shipped: entry count + latest entry) or "registry" (the Dawn product registry, the ' +
+        'canon of what Dawn has: every product with status and description).' + priv + ' Returns { ok, source, url, fetchedAt, value } ' +
+        'or, when the source is unreachable or its format changed, isError with { ok:false, error } — never a cached or ' +
+        'invented value.',
+      inputSchema: { type: 'object', properties: {
+        id: { type: 'string', enum: ids, description: 'Source id: ' + ids.join(' or ') + '.' } },
+        required: ['id'], additionalProperties: false },
+      annotations: RO },
+    { name: 'get_product',
+      title: 'Get one Dawn product from the registry',
+      description: 'Read the Dawn product registry live and return one product by slug (e.g. "opencanon", ' +
+        '"openvehicle"): name, status, what that status means, url, English + Chinese description. A slug the registry ' +
+        'does not hold is isError "no entry" (never invented); an unreachable registry is isError with the error.',
+      inputSchema: { type: 'object', properties: {
+        slug: { type: 'string', description: 'Product slug as written in https://dawnstudio.app/products.json.' } },
+        required: ['slug'], additionalProperties: false },
+      annotations: RO }
+  ];
+}
+var TOOLS = tools();
 var INSTRUCTIONS = 'OpenCanon reads the public Dawn canon live through one shared read client. Use read_source for a ' +
   'whole source (journal = what shipped, registry = what Dawn has) and get_product for one product. Every result names ' +
   'its source URL and read time; isError means the canon could not be read or has no entry — say so, do not guess.';
@@ -63,16 +74,18 @@ function getProduct(slug, o) {
 // Tool runners: each resolves to an MCP CallToolResult, never rejects.
 var RUN = {
   read_source: function (a, o) {
-    if (typeof a.id !== 'string' || !C.SOURCES[a.id])
-      return Promise.resolve(result({ ok: false, source: a.id === undefined ? null : a.id, url: null, error: 'unknown source — use one of: ' + SOURCE_IDS.join(', ') }, true));
+    if (typeof a.id !== 'string' || !(has(C.SOURCES, a.id) || has(o.sources, a.id)))
+      return Promise.resolve(result({ ok: false, source: a.id === undefined ? null : a.id, url: null, error: 'unknown source — use one of: ' + SOURCE_IDS.concat(Object.keys(o.sources || {})).join(', ') }, true));
     return C.read(a.id, o).then(function (r) { return result(r, !r.ok); });
   },
   get_product: function (a, o) { return getProduct(a.slug, o).then(function (r) { return result(r, !r.ok); }); }
 };
 
 // One JSON-RPC message -> a response object, or null for a notification.
-// opts: { fetch, timeoutMs } passed straight to the shared client's read().
+// opts: { fetch, timeoutMs } passed straight to the shared client's read(); the local stdio server
+// adds { sources, readFile, local:true } (the public handle() below never does).
 function mcpOne(msg, opts) {
+  opts = opts || {};
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string')
     return Promise.resolve(rpcError(msg && msg.id, -32600, 'Invalid Request'));
   var id = msg.id, p = msg.params || {};
@@ -83,15 +96,15 @@ function mcpOne(msg, opts) {
       return Promise.resolve(ok({
         protocolVersion: PROTOCOLS.indexOf(p.protocolVersion) !== -1 ? p.protocolVersion : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'opencanon', title: 'OpenCanon — read the Dawn canon', version: C.version },
-        instructions: INSTRUCTIONS }));
+        serverInfo: { name: 'opencanon', title: 'OpenCanon — read the Dawn canon' + (opts.local ? ' (local, with private sources)' : ''), version: C.version },
+        instructions: INSTRUCTIONS + (opts.local ? ' This is the local server: it can also read the owner\'s private sources (listed in read_source); their content stays on this machine.' : '') }));
     case 'ping': return Promise.resolve(ok({}));
-    case 'tools/list': return Promise.resolve(ok({ tools: TOOLS }));
+    case 'tools/list': return Promise.resolve(ok({ tools: opts.sources ? tools(Object.keys(opts.sources)) : TOOLS }));
     case 'tools/call':
-      var run = Object.prototype.hasOwnProperty.call(RUN, p.name) ? RUN[p.name] : null;
+      var run = has(RUN, p.name) ? RUN[p.name] : null;
       if (!run) return Promise.resolve(rpcError(id, -32602, 'Unknown tool: ' + p.name));
       var args = p.arguments && typeof p.arguments === 'object' ? p.arguments : {};
-      return run(args, opts || {}).then(ok, function (e) { // defensive: the client never rejects
+      return run(args, opts).then(ok, function (e) { // defensive: the client never rejects
         return ok(result({ ok: false, error: String(e && e.message || e) }, true));
       });
     default: return Promise.resolve(rpcError(id, -32601, 'Method not found: ' + msg.method));
@@ -121,6 +134,7 @@ function handle(request, env, fetchFn) {
     r.headers.set('allow', 'POST, OPTIONS');
     return Promise.resolve(r);
   }
+  // Public: no private sources, no file reader — a private id is "unknown source" here by construction.
   var o = { fetch: fetchFn || function (u) { return fetch(u); } };
   return request.text().then(function (txt) {
     var msg; try { msg = JSON.parse(txt); } catch (e) { return json(rpcError(null, -32700, 'Parse error'), 400, version); }
@@ -134,4 +148,4 @@ function handle(request, env, fetchFn) {
   });
 }
 
-module.exports = { PROTOCOLS: PROTOCOLS, TOOLS: TOOLS, INSTRUCTIONS: INSTRUCTIONS, getProduct: getProduct, mcpOne: mcpOne, handle: handle };
+module.exports = { PROTOCOLS: PROTOCOLS, TOOLS: TOOLS, tools: tools, INSTRUCTIONS: INSTRUCTIONS, getProduct: getProduct, mcpOne: mcpOne, handle: handle };

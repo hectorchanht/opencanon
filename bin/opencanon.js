@@ -5,6 +5,8 @@
  *   npx github:hectorchanht/opencanon read registry
  *   npx github:hectorchanht/opencanon read journal
  *   npx github:hectorchanht/opencanon product opencanon
+ *   opencanon read <private-id>   (step 5: a private source on this machine, from ~/.config/opencanon/sources.json)
+ *   opencanon mcp                 (step 5: local stdio MCP server — public + private sources)
  *
  * Prints the result as JSON on stdout. Same contract as the client: never a stale or
  * invented value. Exit codes: 0 = read ok; 1 = read failed or no such product (the
@@ -13,19 +15,24 @@
 'use strict';
 const C = require('../v1/canon.js');
 const { getProduct } = require('../surfaces/mcp.js'); // the same product answer the MCP tool gives
+const L = require('../surfaces/local.js'); // the owner's private sources (local config, never public)
 
-const USAGE = [
-  'opencanon ' + C.version + ' — read the public Dawn canon through the shared OpenCanon client',
-  '',
-  'usage:',
-  '  opencanon read <' + Object.keys(C.SOURCES).join('|') + '>   read one source live: { ok, source, url, fetchedAt, value }',
-  '  opencanon product <slug>          one registry product: { ok, slug, url, fetchedAt, product, statusMeaning }',
-  '  opencanon sources                 list the sources and their URLs',
-  '  opencanon --version | --help',
-  '',
-  'exit: 0 ok · 1 read failed / no such product (never a stale or invented value) · 2 usage error',
-  'env:  OPENCANON_TIMEOUT_MS (default 8000)'
-].join('\n');
+function usage(local) {
+  const priv = Object.keys(local.sources);
+  return [
+    'opencanon ' + C.version + ' — read the Dawn canon through the shared OpenCanon client',
+    '',
+    'usage:',
+    '  opencanon read <' + Object.keys(C.SOURCES).concat(priv).join('|') + '>   read one source: { ok, source, url, fetchedAt, value }',
+    '  opencanon product <slug>          one registry product: { ok, slug, url, fetchedAt, product, statusMeaning }',
+    '  opencanon sources                 list the sources (public, and this machine\'s private ones)',
+    '  opencanon mcp                     local MCP server on stdio (public + private sources, read-only)',
+    '  opencanon --version | --help',
+    '',
+    'exit: 0 ok · 1 read failed / no such product / broken private config (never a stale or invented value) · 2 usage error',
+    'env:  OPENCANON_TIMEOUT_MS (default 8000) · OPENCANON_CONFIG (private source list; default ' + L.configPath() + ')'
+  ].join('\n');
+}
 
 const out = obj => process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
 function answer(r) {
@@ -37,15 +44,29 @@ function answer(r) {
 
 async function main(argv) {
   const [cmd, arg, extra] = argv;
-  const opts = { timeoutMs: Number(process.env.OPENCANON_TIMEOUT_MS) || 8000 };
+  const local = L.loadLocal();
+  const USAGE = usage(local);
+  const opts = L.localOpts(local, { timeoutMs: Number(process.env.OPENCANON_TIMEOUT_MS) || 8000 });
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   if (cmd === '--version' || cmd === '-v') { process.stdout.write(C.version + '\n'); return 0; }
   if (cmd === '--help' || cmd === '-h' || cmd === 'help') { process.stdout.write(USAGE + '\n'); return 0; }
   if (cmd === 'sources' && !arg) {
-    out(Object.keys(C.SOURCES).map(id => ({ id, url: C.SOURCES[id].url, owner: C.SOURCES[id].owner })));
+    out(Object.keys(C.SOURCES).map(id => ({ id, url: C.SOURCES[id].url, owner: C.SOURCES[id].owner }))
+      .concat(Object.keys(local.sources).map(id => ({ id, url: local.sources[id].url, owner: local.sources[id].owner, format: local.sources[id].format, private: true }))));
+    if (local.error) { process.stderr.write('opencanon: ' + local.error + '\n'); return 1; }
+    return 0;
+  }
+  if (cmd === 'mcp' && !arg) {
+    if (local.error) process.stderr.write('opencanon mcp: ' + local.error + ' — serving public sources only\n');
+    await L.serveStdio(process.stdin, process.stdout, local, { timeoutMs: opts.timeoutMs });
     return 0;
   }
   if (cmd === 'read' && arg && !extra) {
-    if (!C.SOURCES[arg]) { process.stderr.write('opencanon: unknown source "' + arg + '"\n\n' + USAGE + '\n'); return 2; }
+    if (!has(C.SOURCES, arg) && !has(local.sources, arg)) {
+      // a broken private config is a failure, not a usage error: the id may well be in it
+      if (local.error) return answer({ ok: false, source: arg, url: null, error: local.error });
+      process.stderr.write('opencanon: unknown source "' + arg + '"\n\n' + USAGE + '\n'); return 2;
+    }
     return answer(await C.read(arg, opts));
   }
   if (cmd === 'product' && arg && !extra) return answer(await getProduct(arg, opts));

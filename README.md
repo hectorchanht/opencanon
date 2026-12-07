@@ -3,7 +3,7 @@
 A canon brain anyone can run. Live: https://opencanon.dawnstudio.app/
 Founding brief (goal, name decision, first-slice spec, roadmap): [BRIEF.md](BRIEF.md)
 
-Status: step 4 live — the same read client now has a CLI (`npx github:hectorchanht/opencanon`) and a remote read-only MCP server (`https://opencanon.dawnstudio.app/mcp`). Step 3 made the client one versioned package any Dawn site imports (OpenVehicle is the first sibling reading through it); it reads two public Dawn sources, and the page's own status comes from the product registry, not hard-coded text.
+Status: step 5 live — on the owner's machine the CLI and a local stdio MCP server (`opencanon mcp`) also read a private source (the Dawn rule ledger, offline, from a local file) through the same client; the public page and `/mcp` cannot reach it. Step 4: the same read client now has a CLI (`npx github:hectorchanht/opencanon`) and a remote read-only MCP server (`https://opencanon.dawnstudio.app/mcp`). Step 3 made the client one versioned package any Dawn site imports (OpenVehicle is the first sibling reading through it); it reads two public Dawn sources, and the page's own status comes from the product registry, not hard-coded text.
 
 ## CLI
 ```sh
@@ -13,6 +13,13 @@ npx github:hectorchanht/opencanon product opencanon  # one product + what its st
 npx github:hectorchanht/opencanon sources            # the sources and their URLs
 ```
 Prints JSON. Exit 0 = read ok · 1 = read failed or no such product (the error is printed; never a stale or invented value) · 2 = usage. `OPENCANON_TIMEOUT_MS` sets the read timeout (default 8000).
+
+## Private sources (local only, read-only, offline)
+Register them in `~/.config/opencanon/sources.json` on your own machine (never in this repo; `OPENCANON_CONFIG` points elsewhere):
+```json
+{ "sources": { "dawn-ledger": { "path": "~/repos/dawn-ai/ledger/rule-ledger.jsonl", "format": "ledger", "owner": "hectorchanht/dawn-ai" } } }
+```
+Formats: `journal`, `registry`, `ledger` (JSONL events with `ts`, `rule_id`, `event` → counts + latest event ids; notes are never returned). Then `opencanon read dawn-ledger` (result carries `private: true`) and `opencanon sources` list it. Missing file, unreadable file, changed format or a broken config → exit 1 with the error. A local MCP server on stdio serves public + private sources: `claude mcp add opencanon-local -- node <path-to>/opencanon/bin/opencanon.js mcp`. The public `/mcp` never loads this config — a private id there is "unknown source" (CI checks it live).
 
 ## MCP (remote, read-only)
 `https://opencanon.dawnstudio.app/mcp` — Streamable HTTP, stateless, JSON responses (POST only, no SSE). Tools:
@@ -30,7 +37,7 @@ A failed read or an unknown slug is `isError: true` with the error — never a g
   else console.log('unreachable:', r.error);               // show the failure, no stale value
 </script>
 ```
-Node / bundlers: `npm i github:hectorchanht/opencanon#v1.0.0` → `require('opencanon')` or `import { read } from 'opencanon'`.
+Node / bundlers: `npm i github:hectorchanht/opencanon#v1.1.0` → `require('opencanon')` or `import { read } from 'opencanon'`.
 
 Why this distribution: the client has no dependencies and no build, so the cheapest single source is the URL this site already serves (Cloudflare Pages, CORS-open, deployed on every push); a git-tag install covers Node without a registry account. `/v1/` only gets contract-compatible changes; a break ships as `/v2/` beside it. Consumers are listed in `test.js` (`CONSUMERS`); the live run fails if one stops importing the shared URL.
 
@@ -41,6 +48,7 @@ Consumers today: OpenCanon's own page (`/v1/canon.js`), and OpenVehicle (https:/
 - `v1/canon.mjs` — ES module face: imports `./canon.js` and re-exports it (no second copy of the logic).
 - `bin/opencanon.js` — the CLI (`package.json` `bin`), a thin wrapper over `v1/canon.js`.
 - `surfaces/mcp.js` — the MCP server logic (JSON-RPC, tools, HTTP handler), a thin wrapper over `v1/canon.js`; `getProduct` here is the one product answer both CLI and MCP give.
+- `surfaces/local.js` — Node-only: loads the owner's private source list (local config) and serves the stdio MCP (`opencanon mcp`); holds no parser. Never loaded by the public `/mcp`.
 - `functions/mcp.js` — Cloudflare Pages Function serving `/mcp` from `surfaces/mcp.js` (same deploy as the page).
 - `package.json` — `exports` map for `require` / `import` of `opencanon` (installed from GitHub; `private`, never published to the npm registry).
 - `_redirects` — old `/canon.js` → `/v1/canon.js` (301).
@@ -54,6 +62,7 @@ Consumers today: OpenCanon's own page (`/v1/canon.js`), and OpenVehicle (https:/
 - Each parser throws when its source format changes (registry: not JSON, missing field, unknown status, duplicate slug), so the live CI run goes red instead of a card going blank.
 - The live run also fails if the registry loses OpenCanon's own entry.
 - The store exposes no write API in this slice; the MCP server has no write tool.
+- Private sources: every failure path of a file read is `ok:false`; a private read uses no network (fetch stubbed to throw); the public `/mcp` neither lists nor reads a private id, even with the config in its env, and the public path never loads `fs` or `surfaces/local.js`; live, the deployed `/mcp` answers `dawn-ledger` with "unknown source".
 - The CLI exits 1 with the error on every failure path (HTTP error, fetch throws, format change, timeout, no such product); the MCP tools answer `isError` on the same paths. Both read through `v1/canon.js` and hold no parser.
 - Live (CI, push + daily): the deployed `/mcp` serves the pushed commit and answers `tools/list` + `tools/call`; the CLI and `npx github:hectorchanht/opencanon` (clean cache, must install the pushed commit) read the real registry.
 - Every page string exists in EN and 繁中; static text matches EN; STATUS links the brief.

@@ -14,7 +14,10 @@ const PUBLIC = 'https://opencanon.dawnstudio.app';
 // Sibling surfaces that read through the shared client. Each must import the published URL,
 // never carry its own copy — the live run fails if one stops doing so.
 const CONSUMERS = [{ name: 'OpenVehicle', page: 'https://openvehicle.dawnstudio.app/', uses: PUBLIC + '/v1/canon.mjs' }];
-const EXPORTS = ['version', 'SOURCES', 'parseJournal', 'parseRegistry', 'product', 'read'];
+const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'product', 'read'];
+// Step 5 fixture: a fake event ledger (shape of a private JSONL ledger; no real private content in this repo).
+const LEDGER = '{"ts":"2026-11-19T16:00:00-07:00","rule_id":"r-one","event":"stated","note":"fixture"}\n\n' +
+  '{"ts":"2026-11-21T09:00:00+08:00","rule_id":"r-two","event":"verified","note":"fixture"}\n{"ts":"2026-11-20T00:00:00Z","rule_id":"r-one","event":"verified"}\n';
 const md5 = b => crypto.createHash('md5').update(b).digest('hex');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -134,8 +137,8 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     'globalThis.fetch=async u=>{const m=process.env.OC_STUB;' +
     'if(m==="throw")throw new Error("offline");if(m==="500")return res(500,"");if(m==="format")return res(200,"<html>moved</html>");' +
     'if(m==="hang")return new Promise(()=>{});return res(200,/products/.test(u)?R:J);};\n');
-  const cli = (args, mode) => spawnSync(process.execPath, ['--require', stub, path.join(__dirname, 'bin/opencanon.js')].concat(args),
-    { encoding: 'utf8', env: Object.assign({}, process.env, { OC_STUB: mode || 'ok', OPENCANON_TIMEOUT_MS: '300' }), timeout: 20000 });
+  const cli = (args, mode, cliEnv) => spawnSync(process.execPath, ['--require', stub, path.join(__dirname, 'bin/opencanon.js')].concat(args),
+    { encoding: 'utf8', env: Object.assign({}, process.env, { OC_STUB: mode || 'ok', OPENCANON_TIMEOUT_MS: '300', OPENCANON_CONFIG: path.join(sdir, 'none.json') }, cliEnv || {}), timeout: 20000 });
   const cj = r => { try { return JSON.parse(r.stdout); } catch (e) { return null; } };
   let c = cli(['read', 'registry']);
   ok(c.status === 0 && cj(c) && cj(c).ok && cj(c).value.count === 2, 'CLI read registry → exit 0 + the value');
@@ -158,7 +161,6 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   c = cli(['sources']);
   ok(c.status === 0 && JSON.stringify(cj(c).map(s => s.url)) === JSON.stringify(Object.values(C.SOURCES).map(s => s.url)), 'CLI sources → exit 0 + the client\'s source URLs');
   ok(cli(['--help']).status === 0, 'CLI --help → exit 0');
-  fs.rmSync(sdir, { recursive: true, force: true });
 
   // MCP: protocol + tools, through the real HTTP handler, with a stubbed source.
   const M = require('./surfaces/mcp.js');
@@ -207,6 +209,114 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   const bt = await (await post([{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', id: 2, method: 'tools/list' }])).json();
   ok(Array.isArray(bt) && bt.length === 2 && bt[1].result.tools.length === 2, 'MCP batch → array of responses');
 
+  // --- step 5: private sources on the owner's machine (read-only, offline) -------------
+  // The ledger parser (one client, one parser per format)
+  const lv = C.parseLedger(LEDGER);
+  ok(lv.count === 3 && lv.rules === 2 && lv.events.verified === 2 && lv.latest.rule_id === 'r-two' && lv.latest.ts === '2026-11-21T09:00:00+08:00', 'ledger parser: count, distinct rules, events, latest = max ts (not last line)');
+  ok(!JSON.stringify(lv).includes('fixture'), 'ledger parser returns no free-text fields (notes stay in the file)');
+  for (const [name, body] of Object.entries({ 'not JSON': '{"ts":"2026-11-19","rule_id":"a","event":"x"}\n<html>', 'missing field': '{"ts":"2026-11-19","event":"x"}', 'bad ts': '{"ts":"soon","rule_id":"a","event":"x"}', 'empty': '\n\n' })) {
+    let t = false; try { C.parseLedger(body); } catch (e) { t = /^ledger:/.test(e.message); }
+    ok(t, 'ledger parser throws on format change — ' + name);
+  }
+  ok(Object.keys(C.PARSERS).sort().join() === 'journal,ledger,registry' && C.PARSERS.journal === C.parseJournal, 'PARSERS names every format the client parses');
+  ok(Object.values(C.SOURCES).every(s => s.kind !== 'file' && /^https:\/\//.test(s.url)), 'public SOURCES hold no private (file) source');
+  // read() of a file source: offline, never rejects, never invents
+  const pdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-private-'));
+  const pfile = path.join(pdir, 'ledger.jsonl'); fs.writeFileSync(pfile, LEDGER);
+  const psrc = (p, format) => ({ led: { id: 'led', kind: 'file', path: p, url: 'file://' + p, format: format || 'ledger' } });
+  const rf = p => fs.promises.readFile(p, 'utf8');
+  const noNet = () => { throw new Error('network used'); };
+  let pr = await C.read('led', { sources: psrc(pfile), readFile: rf, fetch: noNet });
+  ok(pr.ok && pr.private === true && pr.value.count === 3 && pr.url === 'file://' + pfile, 'read(private id) → parsed value from the local file, marked private, no network');
+  fs.writeFileSync(path.join(pdir, 'bad.jsonl'), '<html>moved</html>');
+  fs.mkdirSync(path.join(pdir, 'adir'));
+  for (const [name, o] of Object.entries({
+    'file missing': { sources: psrc(path.join(pdir, 'gone.jsonl')), readFile: rf },
+    'unreadable (a directory)': { sources: psrc(path.join(pdir, 'adir')), readFile: rf },
+    'format changed': { sources: psrc(path.join(pdir, 'bad.jsonl')), readFile: rf },
+    'unknown format': { sources: psrc(pfile, 'yaml'), readFile: rf },
+    'no file reader (browser / public /mcp)': { sources: psrc(pfile) },
+    'reader hangs': { sources: psrc(pfile), readFile: () => new Promise(() => {}), timeoutMs: 50 }
+  })) {
+    const r = await C.read('led', o);
+    ok(r && r.ok === false && typeof r.error === 'string' && r.error.length > 0 && !('value' in r), 'read(private) failure surfaces as ok:false — ' + name + ' (' + (r && r.error) + ')');
+  }
+  ok((await C.read('led')).ok === false && (await C.read('constructor')).error === 'unknown source', 'private id without its local opts is unknown; prototype keys are not sources');
+  const shadow = await C.read('registry', { sources: { registry: { id: 'registry', kind: 'file', path: pfile, format: 'ledger' } }, readFile: rf, fetch: async () => res(200, REGISTRY) });
+  ok(shadow.ok && shadow.value.count === 2 && !shadow.private, 'a private source can never shadow a public id');
+
+  // the local config: where the private list lives, and every way it can be wrong
+  const L = require('./surfaces/local.js');
+  ok(L.configPath({ HOME: '/h' }) === '/h/.config/opencanon/sources.json' && L.configPath({ HOME: '/h', XDG_CONFIG_HOME: '/x' }) === '/x/opencanon/sources.json' && L.configPath({ HOME: '/h', OPENCANON_CONFIG: '~/oc.json' }) === '/h/oc.json', 'config path: OPENCANON_CONFIG > XDG_CONFIG_HOME > ~/.config/opencanon/sources.json');
+  const cfg = path.join(pdir, 'sources.json');
+  fs.writeFileSync(cfg, JSON.stringify({ sources: { 'dawn-ledger': { path: 'ledger.jsonl', format: 'ledger', owner: 'fixture' } } }));
+  let lc5 = L.loadLocal({ HOME: pdir, OPENCANON_CONFIG: cfg });
+  ok(!lc5.error && lc5.sources['dawn-ledger'].path === pfile && lc5.sources['dawn-ledger'].kind === 'file', 'config loads; a relative path resolves against the config file');
+  ok(!L.loadLocal({ HOME: pdir, OPENCANON_CONFIG: path.join(pdir, 'none.json') }).error, 'no config file = no private sources (not an error)');
+  for (const [name, body] of Object.entries({
+    'not JSON': '{oops', 'no sources': '{}', 'public id collision': JSON.stringify({ sources: { journal: { path: 'x', format: 'journal' } } }),
+    'unknown format': JSON.stringify({ sources: { a: { path: 'x', format: 'yaml' } } }), 'no path': JSON.stringify({ sources: { a: { format: 'ledger' } } }),
+    'bad id': JSON.stringify({ sources: { 'A B': { path: 'x', format: 'ledger' } } })
+  })) {
+    const f = path.join(pdir, 'c.json'); fs.writeFileSync(f, body);
+    const r = L.loadLocal({ HOME: pdir, OPENCANON_CONFIG: f });
+    ok(r.error && Object.keys(r.sources).length === 0, 'broken config is an error, never a silently partial list — ' + name);
+  }
+
+  // CLI: the real binary reads the private source through the fixture config — with the network stubbed to throw
+  const penv = { OPENCANON_CONFIG: cfg };
+  c = cli(['read', 'dawn-ledger'], 'throw', penv);
+  ok(c.status === 0 && cj(c).ok && cj(c).private === true && cj(c).value.count === 3, 'CLI read <private id> → exit 0 + value, offline (fetch throws)');
+  c = cli(['sources'], 'ok', penv);
+  ok(c.status === 0 && cj(c).some(s => s.id === 'dawn-ledger' && s.private === true) && cj(c).filter(s => !s.private).length === Object.keys(C.SOURCES).length, 'CLI sources lists public + this machine\'s private sources, marked');
+  fs.renameSync(pfile, pfile + '.moved');
+  c = cli(['read', 'dawn-ledger'], 'ok', penv);
+  ok(c.status === 1 && cj(c).ok === false && !('value' in cj(c)) && /ENOENT/.test(c.stderr), 'CLI read <private id>, file missing → exit 1 + error');
+  fs.renameSync(pfile + '.moved', pfile);
+  fs.writeFileSync(path.join(pdir, 'broken.json'), '{oops');
+  c = cli(['read', 'dawn-ledger'], 'ok', { OPENCANON_CONFIG: path.join(pdir, 'broken.json') });
+  ok(c.status === 1 && /not JSON/.test(c.stderr), 'CLI read with a broken private config → exit 1 + the config error (not a silent "unknown")');
+  ok(cli(['read', 'dawn-ledger']).status === 2, 'CLI without the private config: the private id is unknown (exit 2)');
+
+  // local stdio MCP: the real binary, `opencanon mcp`, newline-delimited JSON-RPC
+  const stdio = (msgs, env) => {
+    const r = spawnSync(process.execPath, ['--require', stub, path.join(__dirname, 'bin/opencanon.js'), 'mcp'],
+      { input: msgs.map(m => typeof m === 'string' ? m : JSON.stringify(m)).join('\n') + '\n', encoding: 'utf8', timeout: 20000,
+        env: Object.assign({}, process.env, { OC_STUB: 'throw', OPENCANON_TIMEOUT_MS: '300', OPENCANON_CONFIG: path.join(sdir, 'none.json') }, env || {}) });
+    return { status: r.status, stderr: r.stderr, out: r.stdout.split('\n').filter(Boolean).map(x => JSON.parse(x)) };
+  };
+  const callP = (id, name, args) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+  let sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' }, callP(3, 'read_source', { id: 'dawn-ledger' }), callP(4, 'read_source', { id: 'registry' }), '{oops'], penv);
+  const byId = id => sm.out.find(x => x.id === id);
+  ok(sm.status === 0 && byId(1).result.serverInfo.name === 'opencanon' && /local/.test(byId(1).result.serverInfo.title), 'stdio MCP initialize → local server info, exits 0 on stdin end');
+  ok(sm.out.length === 5 && sm.out[4].error.code === -32700, 'stdio MCP: no reply to a notification; bad JSON → -32700');
+  ok(JSON.stringify(byId(2).result.tools[0].inputSchema.properties.id.enum) === JSON.stringify(Object.keys(C.SOURCES).concat('dawn-ledger')), 'stdio MCP tools/list → read_source ids = public + private');
+  ok(byId(3).result.isError === false && byId(3).result.structuredContent.private === true && byId(3).result.structuredContent.value.count === 3, 'stdio MCP read_source <private id> → the value, offline (fetch throws)');
+  ok(byId(4).result.isError === true && /offline/.test(byId(4).result.structuredContent.error), 'stdio MCP: a public read with no network → isError (never a stale value)');
+  fs.renameSync(pfile, pfile + '.moved');
+  sm = stdio([callP(5, 'read_source', { id: 'dawn-ledger' })], penv);
+  ok(byId(5).result.isError === true && /ENOENT/.test(byId(5).result.structuredContent.error) && !('value' in byId(5).result.structuredContent), 'stdio MCP read_source <private id>, file missing → isError + error');
+  fs.renameSync(pfile + '.moved', pfile);
+
+  // the public /mcp can neither list nor read a private source — even with the private config in its env
+  const prevCfg = process.env.OPENCANON_CONFIG; process.env.OPENCANON_CONFIG = cfg;
+  const ptl = await rpc('tools/list');
+  ok(!JSON.stringify(ptl.result).includes('dawn-ledger') && JSON.stringify(ptl.result.tools[0].inputSchema.properties.id.enum) === JSON.stringify(Object.keys(C.SOURCES)), 'public /mcp tools/list never names a private id');
+  t = await call('read_source', { id: 'dawn-ledger' });
+  ok(t.isError && /unknown source/.test(t.structuredContent.error) && !('value' in t.structuredContent), 'public /mcp read_source <private id> → isError "unknown source"');
+  t = (await M.mcpOne(callP(9, 'read_source', { id: 'registry' }), { sources: psrc(pfile), fetch: stubFetch() })).result; // even handed a source, no reader = no read
+  ok(!t.isError, 'mcpOne without a file reader still reads public sources');
+  t = (await M.mcpOne(callP(9, 'read_source', { id: 'led' }), { sources: psrc(pfile) })).result;
+  ok(t.isError && /owner's machine/.test(t.structuredContent.error), 'without a file reader a private source cannot be read at all');
+  if (prevCfg === undefined) delete process.env.OPENCANON_CONFIG; else process.env.OPENCANON_CONFIG = prevCfg;
+  const NOFS = /require\(['"](fs|node:fs|\.\/local\.js|\.\.\/surfaces\/local\.js)['"]\)|from ['"](fs|node:fs)/;
+  ok(!NOFS.test(read('surfaces/mcp.js')) && !NOFS.test(read('functions/mcp.js')) && !NOFS.test(read('v1/canon.js')), 'the public /mcp path and the client never load fs or the local config (boundary)');
+  ok(/require\('\.\.\/surfaces\/local\.js'\)/.test(read('bin/opencanon.js')) && !/function parse|JSON\.parse\(text\)/.test(read('surfaces/local.js')), 'only the local CLI loads private sources; local.js holds no parser');
+  ok(!fs.readdirSync(__dirname).some(f => /^sources\.json$/.test(f)), 'no private source list committed in the repo');
+  fs.rmSync(pdir, { recursive: true, force: true });
+  fs.rmSync(sdir, { recursive: true, force: true });
+
   // --- page wiring ----------------------------------------------------------
   const html = read('index.html');
   const i18n = JSON.parse(/const I18N=(\{.*?\});\n/.exec(html)[1]);
@@ -231,7 +341,9 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(!/nothing is built or runnable yet/i.test(html), 'STATUS no longer claims nothing is built');
   ok(/npx github:hectorchanht\/opencanon/.test(i18n.statusBody.en) && /opencanon\.dawnstudio\.app\/mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r4.en), 'STATUS + roadmap name the CLI and the /mcp endpoint (step 4 shipped)');
   ok(!/CLI|MCP server,/.test(i18n.statusNot.en.split('.')[0]), 'STATUS no longer lists the CLI / MCP as not built');
-  ok(/^4\. CLI and MCP[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^5\. Private sources/m.test(read('BRIEF.md')), 'BRIEF roadmap: step 4 shipped, step 5 next');
+  ok(/Step 5 shipped 2026-12-07/.test(i18n.statusBody.en) && /opencanon mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r5.en) && /gated writes/i.test(i18n.r6.en), 'STATUS + roadmap: step 5 (private sources, local) shipped, step 6 gated writes next');
+  ok(!/private sources/i.test(i18n.statusNot.en.split('.')[0]) && /writes/.test(i18n.statusNot.en), 'STATUS no longer lists private sources as not built; writes still not built');
+  ok(/^4\. CLI and MCP[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^5\. Private sources[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^6\. Gated writes/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4 + 5 shipped, step 6 (gated writes) next');
   ok(/<link rel="canonical" href="https:\/\/opencanon\.dawnstudio\.app\/">/.test(html) && /og:image/.test(html), 'canonical + media card intact');
 
   // --- live seam ------------------------------------------------------------
@@ -306,6 +418,10 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     ok(lss && lss.ok && lss.value.count >= 1 && /^\d{4}-\d{2}-\d{2}$/.test(lss.value.latest.date), 'LIVE: /mcp tools/call read_source journal → parsed journal — ' + JSON.stringify(lss && (lss.error || lss.value.latest)));
     const lm2 = await live({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_product', arguments: { slug: 'no-such-product-xyz' } } });
     ok(lm2.j && lm2.j.result.isError === true && /no entry/.test(lm2.j.result.structuredContent.error), 'LIVE: /mcp get_product <unknown> → isError "no entry" (never invented)');
+    // step 5: the deployed /mcp can neither list nor read a private source (the id the owner's machine registers)
+    ok(lt.j && JSON.stringify(lt.j.result.tools[0].inputSchema.properties.id.enum) === JSON.stringify(Object.keys(C.SOURCES)) && !/dawn-ledger|private source/.test(JSON.stringify(lt.j.result)), 'LIVE: /mcp tools/list names only the public sources (no private id)');
+    const lpv = await live({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'read_source', arguments: { id: 'dawn-ledger' } } });
+    ok(lpv.j && lpv.j.result.isError === true && /unknown source/.test(lpv.j.result.structuredContent.error) && !('value' in lpv.j.result.structuredContent), 'LIVE: /mcp read_source <private id> → isError "unknown source" (private sources never reachable publicly)');
     if (lp.j) console.log('live: /mcp get_product opencanon = ' + (lps && lps.product ? lps.product.status : lps && lps.error));
 
     // --- LIVE CLI seam: the binary reads the real source; exit 0 only when it did ---
