@@ -4,7 +4,18 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const C = require('./canon.js');
+const os = require('os');
+const vm = require('vm');
+const crypto = require('crypto');
+const { pathToFileURL } = require('url');
+const C = require('./v1/canon.js');
+const PUBLIC = 'https://opencanon.dawnstudio.app';
+// Sibling surfaces that read through the shared client. Each must import the published URL,
+// never carry its own copy — the live run fails if one stops doing so.
+const CONSUMERS = [{ name: 'OpenVehicle', page: 'https://openvehicle.dawnstudio.app/', uses: PUBLIC + '/v1/canon.mjs' }];
+const EXPORTS = ['version', 'SOURCES', 'parseJournal', 'parseRegistry', 'product', 'read'];
+const md5 = b => crypto.createHash('md5').update(b).digest('hex');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 let failed = 0, passed = 0;
 function ok(cond, name) { if (cond) passed++; else { failed++; console.error('FAIL ' + name); } }
@@ -74,6 +85,30 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok((await C.read('nope')).ok === false, 'unknown source is an explicit failure');
   ok(Object.keys(C).every(k => !/write|put|set|save|delete/i.test(k)), 'store exposes no write API (read-only slice)');
 
+  // --- the package: one client, three import paths, same contract --------------
+  const pkg = JSON.parse(read('package.json'));
+  ok(C.version === pkg.version && /^1\.\d+\.\d+$/.test(C.version), 'client version == package version, major 1 == /v1/ path');
+  ok(pkg.private === true, 'package is never published to the npm registry by accident (installed from GitHub)');
+  ok(!fs.existsSync(path.join(__dirname, 'canon.js')), 'no second copy of the client at the old root path');
+  ok(/^\/canon\.js\s+\/v1\/canon\.js\s+301$/m.test(read('_redirects')), 'old /canon.js URL redirects to /v1/canon.js (old links keep working)');
+  ok(EXPORTS.every(k => k in C) && Object.keys(C).every(k => EXPORTS.includes(k)), 'CommonJS exports exactly the v1 API');
+  // classic <script>: no module, no window — must land on the global
+  const box = { setTimeout, clearTimeout, Promise };
+  vm.runInNewContext(read('v1/canon.js'), box);
+  ok(box.OpenCanon && EXPORTS.every(k => k in box.OpenCanon), 'classic script sets globalThis.OpenCanon');
+  const sr = await box.OpenCanon.read('registry', { fetch: async () => res(200, REGISTRY) });
+  ok(sr.ok && box.OpenCanon.product(sr.value, 'opencanon').status === 'building', 'classic script read("registry") works');
+  // ES module + the package's own exports map (require and import of 'opencanon')
+  delete globalThis.OpenCanon; delete require.cache[require.resolve('./v1/canon.js')]; // the .mjs must load canon.js itself
+  const esm = await import(pathToFileURL(path.join(__dirname, 'v1/canon.mjs')).href);
+  ok(EXPORTS.every(k => k in esm) && esm.default && esm.version === C.version, 'ES module exports the v1 API');
+  const er = await esm.read('registry', { fetch: async () => res(200, REGISTRY) });
+  ok(er.ok && esm.product(er.value, 'opencanon').descEn === 'A canon brain', 'ES module read("registry") works');
+  const ef = await esm.read('registry', { fetch: async () => { throw new Error('offline'); } });
+  ok(ef.ok === false && !('value' in ef), 'ES module keeps the never-reject / never-invent contract');
+  ok(/^import '\.\/canon\.js';$/m.test(read('v1/canon.mjs')) && !/function parse|fetchImpl/.test(read('v1/canon.mjs')), 'ES module wraps canon.js, holds no second copy of the logic');
+  ok(typeof require('opencanon').read === 'function' && (await import('opencanon')).read === esm.read, 'package exports map resolves for require + import');
+
   // --- page wiring ----------------------------------------------------------
   const html = read('index.html');
   const i18n = JSON.parse(/const I18N=(\{.*?\});\n/.exec(html)[1]);
@@ -83,7 +118,7 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   used.forEach(k => ok(i18n[k] && i18n[k].en && i18n[k].zh, 'i18n key has EN + 繁中: ' + k));
   for (const m of html.matchAll(/<(?:p|span|h2|li|a|button)\b[^>]*data-i18n="([^"]+)"[^>]*>([^<]*)</g))
     ok(m[2] === i18n[m[1]].en, 'static text matches EN (no stale copy): ' + m[1]);
-  ok(html.indexOf('<script src="/canon.js"></script>') !== -1 && html.indexOf('/canon.js') < html.indexOf('OpenCanon.read('), 'store script loads before the page uses it');
+  ok(html.indexOf('<script src="/v1/canon.js"></script>') !== -1 && html.indexOf('/v1/canon.js"') < html.indexOf('OpenCanon.read('), 'page loads the shared /v1/ client before it uses it');
   ok(/id="live-sk"/.test(html) && /prefers-reduced-motion/.test(html), 'loading skeleton present, reduced-motion respected');
   ok(/\[hidden\]\{display:none!important\}/.test(html), 'hidden beats .sk display:grid (skeleton disappears once live)');
   ok(/loadLive\(\);/.test(html), 'page reads the canon on load (no click needed)');
@@ -112,6 +147,43 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
       const me = C.product(g.value, 'opencanon');
       ok(!!me, 'LIVE: registry has OpenCanon\'s own entry (the page needs it)');
       if (me) console.log('live: registry ' + g.value.count + ' products, opencanon = ' + me.status + ' (' + g.value.statuses[me.status] + ')');
+    }
+
+    // --- LIVE import seam: the PUBLISHED client actually loads and reads -------
+    // --wait-deploy (CI): Pages deploys after the push, so poll up to 10 min for these bytes.
+    const want = { js: md5(read('v1/canon.js')), mjs: md5(read('v1/canon.mjs')) };
+    const get = async u => { const r = await fetch(u, { cache: 'no-store' }); return { r, body: Buffer.from(await r.arrayBuffer()) }; };
+    let js, mjs;
+    for (let i = 0, wait = process.argv.includes('--wait-deploy'); ; i++) {
+      js = await get(PUBLIC + '/v1/canon.js?t=' + Date.now()); mjs = await get(PUBLIC + '/v1/canon.mjs?t=' + Date.now());
+      if ((md5(js.body) === want.js && md5(mjs.body) === want.mjs) || !wait || i >= 40) break;
+      console.log('waiting for deploy of this commit … (' + (i + 1) + ')'); await sleep(15000);
+    }
+    for (const [n, f] of [['canon.js', js], ['canon.mjs', mjs]]) {
+      ok(f.r.status === 200, 'LIVE: /v1/' + n + ' served (HTTP ' + f.r.status + ')');
+      ok(/javascript/.test(f.r.headers.get('content-type') || ''), 'LIVE: /v1/' + n + ' has a JavaScript content-type (module scripts refuse others): ' + f.r.headers.get('content-type'));
+      ok(f.r.headers.get('access-control-allow-origin') === '*', 'LIVE: /v1/' + n + ' is CORS-open (another origin can import it)');
+    }
+    ok(md5(js.body) === want.js && md5(mjs.body) === want.mjs, 'LIVE: published client == this repo (md5 ' + md5(js.body) + ' / ' + md5(mjs.body) + ')');
+    const lbox = { setTimeout, clearTimeout, Promise, fetch };
+    try { vm.runInNewContext(js.body.toString('utf8'), lbox); } catch (e) { console.error(e); }
+    const lr = lbox.OpenCanon ? await lbox.OpenCanon.read('registry', { timeoutMs: 15000 }) : { ok: false, error: 'did not load' };
+    ok(lr.ok && !!lbox.OpenCanon.product(lr.value, 'opencanon'), 'LIVE: published /v1/canon.js loads as a script and read("registry") works — ' + (lr.error || ''));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-live-'));
+    fs.writeFileSync(path.join(dir, 'canon.js'), js.body); fs.writeFileSync(path.join(dir, 'canon.mjs'), mjs.body);
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"commonjs"}');
+    delete globalThis.OpenCanon;
+    let lm = null; try { lm = await import(pathToFileURL(path.join(dir, 'canon.mjs')).href); } catch (e) { console.error(e); }
+    const mr = lm ? await lm.read('registry', { timeoutMs: 15000 }) : { ok: false, error: 'did not import' };
+    ok(mr.ok && !!lm.product(mr.value, 'opencanon'), 'LIVE: published /v1/canon.mjs imports as an ES module and read("registry") works — ' + (mr.error || ''));
+    fs.rmSync(dir, { recursive: true, force: true });
+    const old = await fetch(PUBLIC + '/canon.js', { cache: 'no-store' });
+    ok(old.ok && new URL(old.url).pathname === '/v1/canon.js', 'LIVE: old /canon.js lands on /v1/canon.js (' + old.url + ')');
+    // --- LIVE sibling seam: each consumer still reads through the shared client ---
+    for (const c of CONSUMERS) {
+      let h = ''; try { const r = await fetch(c.page, { cache: 'no-store' }); h = r.ok ? await r.text() : ''; } catch (e) {}
+      ok(h.includes(c.uses), 'LIVE: ' + c.name + ' imports the shared client (' + c.uses + ')');
+      ok(!/function parseRegistry|parseRegistry\s*[:=]\s*function/.test(h), 'LIVE: ' + c.name + ' carries no copy of the client');
     }
   }
 

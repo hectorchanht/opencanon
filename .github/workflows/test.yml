@@ -2,6 +2,7 @@ name: test
 on:
   push:
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: '17 6 * * *'   # daily: catches the live canon source changing format
 jobs:
@@ -12,4 +13,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - run: node test.js --live
+      - run: node test.js --live --wait-deploy   # also waits for this push to be live, then imports the published client

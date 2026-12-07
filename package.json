@@ -1,0 +1,15 @@
+{
+  "name": "opencanon",
+  "version": "1.0.0",
+  "description": "OpenCanon read client: one read-only client for the public Dawn canon (journal + product registry). Never rejects, never invents.",
+  "private": true,
+  "main": "v1/canon.js",
+  "exports": {
+    ".": { "import": "./v1/canon.mjs", "require": "./v1/canon.js" },
+    "./v1": { "import": "./v1/canon.mjs", "require": "./v1/canon.js" }
+  },
+  "files": ["v1/"],
+  "repository": { "type": "git", "url": "git+https://github.com/hectorchanht/opencanon.git" },
+  "homepage": "https://opencanon.dawnstudio.app/",
+  "scripts": { "test": "node test.js" }
+}

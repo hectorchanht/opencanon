@@ -16,8 +16,16 @@
  * Source #2: the Dawn product registry (https://dawnstudio.app/products.json),
  * "the one canon of what Dawn has" — every product's name, status and blurb.
  *
- * Plain script, no build, no dependencies. window.OpenCanon in the browser,
- * module.exports for node test.js.
+ * ONE client for every Dawn site (step 3), served at a stable, versioned URL:
+ *   classic script  https://opencanon.dawnstudio.app/v1/canon.js   -> globalThis.OpenCanon
+ *   ES module       https://opencanon.dawnstudio.app/v1/canon.mjs  -> import { read, product } ...
+ *   Node / bundlers npm i github:hectorchanht/opencanon#v1.0.0    -> require('opencanon') / import
+ * /v1/ only ever gets contract-compatible changes (same never-reject / never-invent
+ * contract, same names); a breaking change ships as /v2/ beside it. Do not copy this
+ * file into another site — import it, so every site reads through one client.
+ *
+ * Plain script, no build, no dependencies. Sets globalThis.OpenCanon everywhere
+ * (canon.mjs re-exports it) and module.exports under CommonJS.
  */
 (function (root) {
   'use strict';
@@ -111,7 +119,7 @@
       .then(function (r) { clearTimeout(timer); return r; });
   }
 
-  var api = { SOURCES: SOURCES, parseJournal: parseJournal, parseRegistry: parseRegistry, product: product, read: read };
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  else root.OpenCanon = api;
-})(typeof window !== 'undefined' ? window : this);
+  var api = { version: '1.0.0', SOURCES: SOURCES, parseJournal: parseJournal, parseRegistry: parseRegistry, product: product, read: read };
+  if (root) root.OpenCanon = api;
+  if (typeof module !== 'undefined' && module && module.exports) module.exports = api;
+})(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : typeof self !== 'undefined' ? self : this);

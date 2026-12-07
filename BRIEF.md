@@ -44,13 +44,13 @@ Method (Dawn Name Canon, 正名錄): many candidates, scored on (1) understood o
 
 1. Founding brief + read-only store, one surface reading a live value — **shipped 2026-12-06**.
 2. Second public source: the Dawn product registry (`https://dawnstudio.app/products.json`, owner `hectorchanht/dawn-studio`, published there 2026-12-06), read the same way. The page shows its own status (OpenCanon's registry entry: status + description) instead of hard-coded text, with skeleton / live / unreachable states — **shipped 2026-12-06**.
-3. JS API: the read client as a package any Dawn site can import (one client, not a copy per site).
+3. JS API: the read client as a package any Dawn site can import (one client, not a copy per site) — **shipped 2026-12-07**. Served at `https://opencanon.dawnstudio.app/v1/canon.js` (script) and `/v1/canon.mjs` (ES module), installable as `npm i github:hectorchanht/opencanon#v1.0.0`. Why: zero-build, zero-dependency code is cheapest to serve from the URL the site already deploys (CORS-open, on every push), with no registry account; `/v1/` keeps the contract, a break ships as `/v2/`. First sibling: OpenVehicle reads its own registry status through it. CI imports the published files daily and fails if a consumer stops importing the shared URL.
 4. CLI and MCP read surfaces over the same store.
 5. Private sources on the owner's own machine (offline-first; the vault), then gated writes (capture → distill → enrich → merge/dedupe → gate).
 
 ## 6. Dawn Platform Sync check (doctrine 2026-11-19)
 
-1. **Shared layer:** ✅ reads Dawn's shared public canon on dawnstudio.app; page keeps the shared Dawn chrome and Dawn Analytics module. ⚠️ the read client is still a per-site file until step 3.
+1. **Shared layer:** ✅ reads Dawn's shared public canon on dawnstudio.app; page keeps the shared Dawn chrome and Dawn Analytics module. ✅ the read client is one shared, versioned package (step 3); sibling sites import it instead of copying it.
 2. **No stale copies:** ✅ one owner per fact (the journal); OpenCanon only reads, never copies, and shows failure instead of a stale value.
-3. **Bridges named:** dawn-studio (journal + product registry); OpenVehicle (citations), OpenOracle (public face), DawnGlance (form) will read from OpenCanon once step 3 ships.
+3. **Bridges named:** dawn-studio (journal + product registry); OpenVehicle (citations) reads through the shared client since 2026-12-07; OpenOracle (public face) and DawnGlance (form) are next.
 4. **Rebuildable:** ✅ plain script, no build, no dependencies; anyone can rebuild it from this repo. Dawn's edge is the canon behind it, not the reader.
