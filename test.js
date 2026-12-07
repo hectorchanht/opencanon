@@ -421,14 +421,75 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   // the boundary: only the CLI loads the write surface; no MCP server has a write tool
   ok(/require\('\.\.\/v1\/canon\.js'\)/.test(read('surfaces/write.js')) && !/function parse|JSON\.parse\(/.test(read('surfaces/write.js')), 'write surface dedupes through v1/canon.js, holds no parser');
   const code = f => read(f).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, ''); // comments may name write.js; code may not load it
-  ok(/require\('\.\.\/surfaces\/write\.js'\)/.test(read('bin/opencanon.js')) && !/write\.js/.test(['surfaces/mcp.js', 'surfaces/local.js', 'functions/mcp.js', 'v1/canon.js'].map(code).join('\n')), 'only the CLI loads surfaces/write.js (no MCP surface, not the client)');
+  ok(/require\('\.\.\/surfaces\/write\.js'\)/.test(read('bin/opencanon.js')) && /require\('\.\/write\.js'\)/.test(read('surfaces/local.js')) && !/write\.js/.test(['surfaces/mcp.js', 'functions/mcp.js', 'v1/canon.js'].map(code).join('\n')), 'write.js is loaded by the CLI and the local stdio server only (never the public /mcp path, never the client)');
+  ok(/W\.propose\(/.test(code('surfaces/local.js')) && !/W\.capture|\.capture\(|writeLine|--apply/.test(code('surfaces/local.js')) && !/W\.|capture\(|writeLine/.test(code('surfaces/mcp.js')), 'the local stdio server calls propose() only — capture() (the write) is reachable from the CLI alone');
   ok(!/writeFile|appendFile|openSync|require\(/.test(code('v1/canon.js')), 'the client v1/canon.js never writes');
   sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }, callP(2, 'capture', { target: 'inbox', text: 'x' }), callP(3, 'read_source', { id: 'inbox' })], wenv);
-  ok(JSON.stringify(byId(1).result.tools.map(x => x.name)) === '["read_source","get_product"]' && byId(1).result.tools.every(x => x.annotations.readOnlyHint && !x.annotations.destructiveHint), 'local stdio MCP: still read-only tools only, even with a capture target configured');
+  ok(JSON.stringify(byId(1).result.tools.map(x => x.name)) === '["read_source","get_product","propose_capture"]' && byId(1).result.tools.every(x => x.annotations.readOnlyHint && !x.annotations.destructiveHint), 'local stdio MCP with a capture target: read tools + propose_capture, all read-only (no write tool)');
   ok(byId(2).error && byId(2).error.code === -32602 && lines().length === 3, 'local stdio MCP: a write call is "Unknown tool" and writes nothing');
   ok(byId(3).result.isError === true, 'local stdio MCP read_source <broken inbox> → isError (never a partial value)');
   t = await rpc('tools/call', { name: 'capture', arguments: { target: 'inbox', text: 'x' } });
   ok(t.error && t.error.code === -32602, 'public /mcp: a write call is "Unknown tool"');
+
+  // --- step 7: agent proposes, owner applies (propose_capture on the local stdio MCP only) ----------
+  const zdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-propose-'));
+  const zcfg = path.join(zdir, 'sources.json'), zbox = path.join(zdir, 'box', 'inbox.jsonl'), zro = path.join(zdir, 'ro.json');
+  fs.writeFileSync(zcfg, JSON.stringify({ sources: {
+    inbox: { path: 'box/inbox.jsonl', format: 'inbox', capture: true },
+    'ro-inbox': { path: 'box/inbox.jsonl', format: 'inbox' } } }));
+  fs.writeFileSync(zro, JSON.stringify({ sources: { 'ro-inbox': { path: 'box/inbox.jsonl', format: 'inbox' } } }));
+  const zenv = { OPENCANON_CONFIG: zcfg };
+  const zmd5 = () => fs.existsSync(zbox) ? md5(fs.readFileSync(zbox)) : 'absent';
+  // no capture target (none / read-only only / broken config) → no propose tool, and calling it is "Unknown tool"
+  for (const [name, env] of [['no config', {}], ['read-only inbox only', { OPENCANON_CONFIG: zro }], ['broken config', { OPENCANON_CONFIG: path.join(pdir, 'broken.json') }]]) {
+    sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }, callP(2, 'propose_capture', { target: 'inbox', text: 'x' })], env);
+    ok(!byId(1).result.tools.some(x => x.name === 'propose_capture') && byId(2).error && byId(2).error.code === -32602, 'stdio MCP without a capture target lists no propose_capture; calling it → -32602 — ' + name);
+  }
+  ok(zmd5() === 'absent', 'no propose call without a target wrote anything');
+  ok(JSON.stringify(M.TOOLS) === JSON.stringify(M.tools()) && !M.tools(['a']).some(x => x.name === 'propose_capture') && M.tools([], ['inbox']).some(x => x.name === 'propose_capture'), 'tools(): propose_capture only when capture ids are passed (the public list never passes them)');
+  // with a target: listed, read-only annotated, the target enum = the capture ids only
+  const QT = "Agent's note:\n  keep the gate #opencanon https://opencanon.dawnstudio.app/";
+  sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    callP(3, 'propose_capture', { target: 'inbox', text: QT }), callP(4, 'propose_capture', { target: 'inbox', text: QT })], zenv);
+  const zpt = byId(2).result.tools.find(x => x.name === 'propose_capture');
+  ok(zpt && zpt.annotations.readOnlyHint === true && zpt.annotations.destructiveHint === false && JSON.stringify(zpt.inputSchema.properties.target.enum) === '["inbox"]' && JSON.stringify(zpt.inputSchema.required) === '["target","text"]', 'stdio MCP tools/list → propose_capture: readOnlyHint, target enum = capture targets only');
+  ok(/propose_capture/.test(byId(1).result.instructions) && /no approval token/.test(byId(1).result.instructions), 'local initialize instructions tell the agent it gets no token and must hand the owner the line');
+  const zpr = byId(3).result, ps = zpr.structuredContent;
+  ok(zpr.isError === false && ps.ok && ps.verdict === 'new' && ps.applied === false && /^\+ /.test(ps.diff) && ps.entry.tags.join() === 'opencanon' && /^opencanon capture inbox '/.test(ps.owner), 'propose_capture → { verdict:new, applied:false, entry, diff, owner } (isError false)');
+  ok(!('approve' in ps) && !('next' in ps) && !('line' in ps) && JSON.stringify(byId(4).result) === JSON.stringify(zpr), 'propose_capture result carries no approval token; the same call twice gives the same proposal');
+  ok(zmd5() === 'absent', 'propose_capture called twice wrote nothing (the inbox does not even exist)');
+  // the owner line, run as-is by a POSIX shell → the CLI shows the same proposal WITH the token; the agent's output never contained it
+  const ownerRun = (line, extra) => spawnSync('/bin/sh', ['-c', line.replace(/^opencanon /, '"$OC_NODE" --require "$OC_REQ" "$OC_BIN" ') + (extra || '')],
+    { encoding: 'utf8', timeout: 20000, env: Object.assign({}, process.env, { OC_NODE: process.execPath, OC_REQ: stub, OC_BIN: path.join(__dirname, 'bin/opencanon.js'), OC_STUB: 'throw', OPENCANON_TIMEOUT_MS: '300' }, zenv) });
+  c = ownerRun(ps.owner);
+  const od = cj(c);
+  ok(c.status === 0 && od && od.entry.hash === ps.entry.hash && od.entry.text === ps.entry.text && od.diff === ps.diff && /^[0-9a-f]{16}$/.test(od.approve), 'the owner line (shell-quoted: quote + newline) → the CLI shows the identical diff plus the approval token');
+  ok(!sm.out.map(x => JSON.stringify(x)).join('\n').includes(od.approve), 'the token never appears anywhere in the agent\'s stdio MCP output');
+  ok(zmd5() === 'absent', 'the owner\'s dry run wrote nothing');
+  c = ownerRun(ps.owner.replace(/^opencanon capture inbox /, 'opencanon capture inbox --apply ' + od.approve + ' '));
+  ok(c.status === 0 && cj(c).applied === true && fs.readFileSync(zbox, 'utf8').split('\n').filter(Boolean).length === 1 && JSON.parse(fs.readFileSync(zbox, 'utf8')).hash === ps.entry.hash, 'owner applies with --apply <token> → exactly the proposed entry lands (one line)');
+  const zonce = zmd5();
+  // after the apply: the same proposal is a duplicate (no owner line), and nothing more is written
+  sm = stdio([callP(5, 'propose_capture', { target: 'inbox', text: '  ' + QT.toUpperCase() + '  ' })], zenv);
+  ok(byId(5).result.isError === false && byId(5).result.structuredContent.verdict === 'duplicate' && !('owner' in byId(5).result.structuredContent) && !('diff' in byId(5).result.structuredContent) && zmd5() === zonce, 'propose_capture of a held item → verdict duplicate, no owner line, file unchanged');
+  // every failure path is isError, writes nothing
+  const zbad = [['read-only target', { target: 'ro-inbox', text: 'x' }, /read-only/], ['public source', { target: 'journal', text: 'x' }, /public source/],
+    ['unknown target', { target: 'nope', text: 'x' }, /no capture target/], ['empty text', { target: 'inbox', text: '  \n ' }, /nothing to capture/],
+    ['missing text', { target: 'inbox' }, /nothing to capture/], ['too long', { target: 'inbox', text: 'z'.repeat(W.MAX_CHARS + 1) }, /too long/]];
+  sm = stdio(zbad.map((b, i) => callP(10 + i, 'propose_capture', b[1])), zenv);
+  zbad.forEach((b, i) => { const r = byId(10 + i).result; ok(r.isError === true && r.structuredContent.ok === false && b[2].test(r.structuredContent.error) && !('approve' in r.structuredContent), 'propose_capture refused → isError — ' + b[0] + ' (' + r.structuredContent.error + ')'); });
+  fs.appendFileSync(zbox, '<html>moved</html>\n');
+  const zbroken = zmd5();
+  sm = stdio([callP(20, 'propose_capture', { target: 'inbox', text: 'after the break' })], zenv);
+  ok(byId(20).result.isError === true && /cannot read the inbox/.test(byId(20).result.structuredContent.error) && zmd5() === zbroken, 'propose_capture on a broken inbox → isError (never treated as empty), nothing written');
+  // the public /mcp: no propose tool, even when handed sources; calling it is "Unknown tool"
+  t = await rpc('tools/list');
+  ok(JSON.stringify(t.result.tools.map(x => x.name)) === '["read_source","get_product"]', 'public /mcp tools/list unchanged: read_source + get_product (no propose_capture)');
+  t = await rpc('tools/call', { name: 'propose_capture', arguments: { target: 'inbox', text: 'x' } });
+  ok(t.error && t.error.code === -32602, 'public /mcp: propose_capture → "Unknown tool"');
+  t = await M.mcpOne(callP(9, 'propose_capture', { target: 'inbox', text: 'x' }), { sources: L.loadLocal({ HOME: zdir, OPENCANON_CONFIG: zcfg }).sources, captureTargets: ['inbox'] });
+  ok(t.error && t.error.code === -32602, 'mcpOne without a propose function (the public path) → propose_capture does not exist, even given a capture source');
+  fs.rmSync(zdir, { recursive: true, force: true });
   fs.rmSync(wdir, { recursive: true, force: true });
   fs.rmSync(pdir, { recursive: true, force: true });
   fs.rmSync(sdir, { recursive: true, force: true });
@@ -458,9 +519,10 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(/npx github:hectorchanht\/opencanon/.test(i18n.statusBody.en) && /opencanon\.dawnstudio\.app\/mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r4.en), 'STATUS + roadmap name the CLI and the /mcp endpoint (step 4 shipped)');
   ok(!/CLI|MCP server,/.test(i18n.statusNot.en.split('.')[0]), 'STATUS no longer lists the CLI / MCP as not built');
   ok(/Step 5 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r5.en), 'STATUS + roadmap: step 5 (private sources, local) shipped');
-  ok(/^Step 6 shipped 2026-12-07/.test(i18n.statusBody.en) && /opencanon capture/.test(i18n.statusBody.en) && /--apply/.test(i18n.statusBody.en) && /gated writes[^]*shipped 2026-12-07/i.test(i18n.r6.en) && /propose-only/.test(i18n.r7.en) && /data-i18n="r7"/.test(html), 'STATUS + roadmap: step 6 (gated writes, local) shipped, step 7 (agent proposes, owner applies) next');
-  ok(!/^Not built yet: writes \(/.test(i18n.statusNot.en) && /agent/.test(i18n.statusNot.en), 'STATUS no longer lists writes as not built; agent writes still not built');
-  ok(/^4\. CLI and MCP[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^5\. Private sources[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^6\. Gated writes[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^7\. /m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–6 shipped, step 7 next');
+  ok(/Step 6 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon capture/.test(i18n.statusBody.en) && /--apply/.test(i18n.statusBody.en) && /gated writes[^]*shipped 2026-12-07/i.test(i18n.r6.en), 'STATUS + roadmap: step 6 (gated writes, local) shipped');
+  ok(/^Step 7 shipped 2026-12-07/.test(i18n.statusBody.en) && /propose_capture/.test(i18n.statusBody.en) && /never the approval token/.test(i18n.statusBody.en) && /propose_capture[^]*shipped 2026-12-07/.test(i18n.r7.en) && /Promote/.test(i18n.r8.en) && /data-i18n="r8"/.test(html), 'STATUS + roadmap: step 7 (agent proposes, owner applies) shipped, step 8 (promote through the repo\'s gate) next');
+  ok(/^Not built yet: promoting/.test(i18n.statusNot.en) && /only propose/.test(i18n.statusNot.en), 'STATUS: agent writes no longer "not built" — an agent can only propose; promotion is next');
+  ok([4, 5, 6, 7].every(n => new RegExp('^' + n + '\\. [^\\n]*\\*\\*shipped 2026-12-07\\*\\*', 'm').test(read('BRIEF.md'))) && /^8\. Promote/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–7 shipped, step 8 (promote) next');
   ok(/<link rel="canonical" href="https:\/\/opencanon\.dawnstudio\.app\/">/.test(html) && /og:image/.test(html), 'canonical + media card intact');
 
   // --- live seam ------------------------------------------------------------
@@ -543,6 +605,9 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     ok(lt.j && lt.j.result.tools.every(x => x.annotations && x.annotations.readOnlyHint === true && x.annotations.destructiveHint === false), 'LIVE: /mcp tools are all read-only (no write tool)');
     const lw = await live({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'capture', arguments: { target: 'inbox', text: 'x' } } });
     ok(lw.j && lw.j.error && lw.j.error.code === -32602 && !lw.j.result, 'LIVE: /mcp tools/call capture → "Unknown tool" (writes never reachable publicly)');
+    // step 7: the propose-only tool lives on the local stdio server only — never on the deployed /mcp
+    const lpc = await live({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'propose_capture', arguments: { target: 'inbox', text: 'x' } } });
+    ok(lpc.j && lpc.j.error && lpc.j.error.code === -32602 && !lpc.j.result && lt.j && !lt.j.result.tools.some(x => x.name === 'propose_capture'), 'LIVE: /mcp has no propose_capture (not listed; a call is "Unknown tool")');
     if (lp.j) console.log('live: /mcp get_product opencanon = ' + (lps && lps.product ? lps.product.status : lps && lps.error));
 
     // --- LIVE CLI seam: the binary reads the real source; exit 0 only when it did ---

@@ -21,6 +21,7 @@ var os = require('os');
 var path = require('path');
 var C = require('../v1/canon.js');
 var M = require('./mcp.js');
+var W = require('./write.js'); // step 7: propose() only — the stdio MCP never calls capture()
 
 function configPath(env) {
   env = env || process.env;
@@ -78,6 +79,13 @@ function localOpts(local, extra) {
 function serveStdio(input, output, local, extra) {
   var opts = localOpts(local, extra);
   opts.local = true;
+  // Step 7: the propose-only tool exists only when the owner has a capture target (and the config is sound).
+  var targets = local.error ? [] : Object.keys(local.sources).filter(function (id) { return local.sources[id].capture; });
+  if (targets.length) {
+    var readOpts = localOpts(local, extra);
+    opts.captureTargets = targets;
+    opts.propose = function (target, text) { return W.propose(target, text, { local: local, opts: readOpts }); };
+  }
   var buf = '', chain = Promise.resolve(), ended = false;
   var send = function (obj) { if (obj !== null) output.write(JSON.stringify(obj) + '\n'); };
   function line(txt) {

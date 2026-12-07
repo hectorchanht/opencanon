@@ -198,7 +198,7 @@
       .then(function (r) { clearTimeout(timer); return r; });
   }
 
-  var api = { version: '1.2.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, product: product, read: read };
+  var api = { version: '1.3.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, product: product, read: read };
   if (root) root.OpenCanon = api;
   if (typeof module !== 'undefined' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : typeof self !== 'undefined' ? self : this);

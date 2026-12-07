@@ -3,7 +3,7 @@
 A canon brain anyone can run. Live: https://opencanon.dawnstudio.app/
 Founding brief (goal, name decision, first-slice spec, roadmap): [BRIEF.md](BRIEF.md)
 
-Status: step 6 live — the first write, gated and local only: `opencanon capture <inbox> "text"` proposes (dry run, nothing written), `--apply <token>` writes one deduped line into the owner's inbox; the public page and `/mcp` have no write path. Step 5 — on the owner's machine the CLI and a local stdio MCP server (`opencanon mcp`) also read a private source (the Dawn rule ledger, offline, from a local file) through the same client; the public page and `/mcp` cannot reach it. Step 4: the same read client now has a CLI (`npx github:hectorchanht/opencanon`) and a remote read-only MCP server (`https://opencanon.dawnstudio.app/mcp`). Step 3 made the client one versioned package any Dawn site imports (OpenVehicle is the first sibling reading through it); it reads two public Dawn sources, and the page's own status comes from the product registry, not hard-coded text.
+Status: step 7 live — an AI agent can propose a capture but never land it: the local stdio MCP server (`opencanon mcp`) has `propose_capture`, which returns the diff and the exact CLI line for the owner, never the approval token; the owner applies from the CLI. Step 6 — the first write, gated and local only: `opencanon capture <inbox> "text"` proposes (dry run, nothing written), `--apply <token>` writes one deduped line into the owner's inbox; the public page and `/mcp` have no write path. Step 5 — on the owner's machine the CLI and a local stdio MCP server (`opencanon mcp`) also read a private source (the Dawn rule ledger, offline, from a local file) through the same client; the public page and `/mcp` cannot reach it. Step 4: the same read client now has a CLI (`npx github:hectorchanht/opencanon`) and a remote read-only MCP server (`https://opencanon.dawnstudio.app/mcp`). Step 3 made the client one versioned package any Dawn site imports (OpenVehicle is the first sibling reading through it); it reads two public Dawn sources, and the page's own status comes from the product registry, not hard-coded text.
 
 ## CLI
 ```sh
@@ -31,7 +31,7 @@ opencanon capture inbox "Read the WAL paper #storage https://example.org/wal"   
 opencanon capture inbox --apply <token> "Read the WAL paper #storage https://example.org/wal"   # appends one line
 echo "a note" | opencanon capture inbox -                                       # raw item from stdin
 ```
-capture → distill → enrich (title, #tags, links, dedupe hash — all shown) → dedupe against the inbox (same words = same capture: `verdict: "duplicate"`, nothing written) → gate (the token covers that exact entry and the inbox as it was; anything else is refused). Exit 0 = proposal shown, written, or already held · 1 = refused or failed, nothing written · 2 = usage. `opencanon read inbox` returns counts and ids, never the text. No MCP server has a write tool (step 7 adds a propose-only one locally).
+capture → distill → enrich (title, #tags, links, dedupe hash — all shown) → dedupe against the inbox (same words = same capture: `verdict: "duplicate"`, nothing written) → gate (the token covers that exact entry and the inbox as it was; anything else is refused). Exit 0 = proposal shown, written, or already held · 1 = refused or failed, nothing written · 2 = usage. `opencanon read inbox` returns counts and ids, never the text. No MCP server has a write tool. Step 7: with a capture target configured, the local stdio MCP also lists `propose_capture({ target, text })` — same pipeline, returns `{ verdict, entry, diff, owner }` where `owner` is the shell-quoted CLI line (`opencanon capture inbox '…'`) the owner runs to see the same diff with its token; it never returns the token and never writes (no pending store either: the proposal is re-derived from the inbox). The public `/mcp` has no such tool.
 
 ## MCP (remote, read-only)
 `https://opencanon.dawnstudio.app/mcp` — Streamable HTTP, stateless, JSON responses (POST only, no SSE). Tools:
@@ -60,7 +60,7 @@ Consumers today: OpenCanon's own page (`/v1/canon.js`), and OpenVehicle (https:/
 - `v1/canon.mjs` — ES module face: imports `./canon.js` and re-exports it (no second copy of the logic).
 - `bin/opencanon.js` — the CLI (`package.json` `bin`), a thin wrapper over `v1/canon.js`.
 - `surfaces/mcp.js` — the MCP server logic (JSON-RPC, tools, HTTP handler), a thin wrapper over `v1/canon.js`; `getProduct` here is the one product answer both CLI and MCP give.
-- `surfaces/local.js` — Node-only: loads the owner's private source list (local config) and serves the stdio MCP (`opencanon mcp`); holds no parser. Never loaded by the public `/mcp`.
+- `surfaces/local.js` — Node-only: loads the owner's private source list (local config) and serves the stdio MCP (`opencanon mcp`), including `propose_capture` (it calls `write.js` `propose()` only, never `capture()`); holds no parser. Never loaded by the public `/mcp`.
 - `functions/mcp.js` — Cloudflare Pages Function serving `/mcp` from `surfaces/mcp.js` (same deploy as the page).
 - `package.json` — `exports` map for `require` / `import` of `opencanon` (installed from GitHub; `private`, never published to the npm registry).
 - `_redirects` — old `/canon.js` → `/v1/canon.js` (301).

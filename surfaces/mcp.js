@@ -19,9 +19,11 @@ var RO = { readOnlyHint: true, openWorldHint: true, idempotentHint: true, destru
 var has = function (o, k) { return !!o && Object.prototype.hasOwnProperty.call(o, k); };
 
 // The tool list for a set of source ids. The public /mcp only ever builds it from C.SOURCES;
-// the local stdio server (surfaces/local.js) adds the owner's private ids.
-function tools(privateIds) {
-  privateIds = privateIds || [];
+// the local stdio server (surfaces/local.js) adds the owner's private ids and, when the owner has a
+// capture target, the propose-only tool (step 7). The public /mcp never passes captureIds.
+var PROPOSE = { readOnlyHint: true, openWorldHint: false, idempotentHint: true, destructiveHint: false };
+function tools(privateIds, captureIds) {
+  privateIds = privateIds || []; captureIds = captureIds || [];
   var ids = SOURCE_IDS.concat(privateIds);
   var priv = privateIds.length ? ' On this machine also the owner\'s private sources: ' + privateIds.map(function (i) { return '"' + i + '"'; }).join(', ') +
     ' (read from local files, offline; private: true in the result).' : '';
@@ -46,7 +48,20 @@ function tools(privateIds) {
         slug: { type: 'string', description: 'Product slug as written in https://dawnstudio.app/products.json.' } },
         required: ['slug'], additionalProperties: false },
       annotations: RO }
-  ];
+  ].concat(captureIds.length ? [
+    { name: 'propose_capture',
+      title: 'Propose a capture into the owner\'s inbox (writes nothing)',
+      description: 'Propose one item for the owner\'s local capture inbox. Runs the same pipeline as the CLI ' +
+        '(distill → enrich → dedupe against what the inbox holds) and returns { ok, target, verdict: "new"|"duplicate", ' +
+        'applied:false, entry, diff, owner, note }. It NEVER writes and never returns an approval token: only the owner ' +
+        'can apply, by running the "owner" CLI line (which shows the same diff with a token) and then --apply <token>. ' +
+        'Hand the owner that line; do not claim the item was saved. A refused target, empty or oversized text is isError.',
+      inputSchema: { type: 'object', properties: {
+        target: { type: 'string', enum: captureIds, description: 'Capture target (an inbox the owner marked "capture": true): ' + captureIds.join(' or ') + '.' },
+        text: { type: 'string', description: 'The raw item: a note, a decision, a pointer (≤ 8000 chars). #tags and links are picked out and shown.' } },
+        required: ['target', 'text'], additionalProperties: false },
+      annotations: PROPOSE }
+  ] : []);
 }
 var TOOLS = tools();
 var INSTRUCTIONS = 'OpenCanon reads the public Dawn canon live through one shared read client. Use read_source for a ' +
@@ -78,7 +93,12 @@ var RUN = {
       return Promise.resolve(result({ ok: false, source: a.id === undefined ? null : a.id, url: null, error: 'unknown source — use one of: ' + SOURCE_IDS.concat(Object.keys(o.sources || {})).join(', ') }, true));
     return C.read(a.id, o).then(function (r) { return result(r, !r.ok); });
   },
-  get_product: function (a, o) { return getProduct(a.slug, o).then(function (r) { return result(r, !r.ok); }); }
+  get_product: function (a, o) { return getProduct(a.slug, o).then(function (r) { return result(r, !r.ok); }); },
+  // Step 7: only the local stdio server hands in o.propose (surfaces/write.js propose, bound to the owner's
+  // config). This file never loads the write surface; without o.propose the tool does not exist.
+  propose_capture: function (a, o) {
+    return o.propose(a.target, a.text).then(function (r) { return result(r, !r.ok); });
+  }
 };
 
 // One JSON-RPC message -> a response object, or null for a notification.
@@ -97,11 +117,12 @@ function mcpOne(msg, opts) {
         protocolVersion: PROTOCOLS.indexOf(p.protocolVersion) !== -1 ? p.protocolVersion : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'opencanon', title: 'OpenCanon — read the Dawn canon' + (opts.local ? ' (local, with private sources)' : ''), version: C.version },
-        instructions: INSTRUCTIONS + (opts.local ? ' This is the local server: it can also read the owner\'s private sources (listed in read_source); their content stays on this machine.' : '') }));
+        instructions: INSTRUCTIONS + (opts.local ? ' This is the local server: it can also read the owner\'s private sources (listed in read_source); their content stays on this machine.' : '') +
+          (opts.propose ? ' propose_capture files a proposal for the owner\'s inbox: it writes nothing and returns no approval token — give the owner its "owner" CLI line; only they can apply.' : '') }));
     case 'ping': return Promise.resolve(ok({}));
-    case 'tools/list': return Promise.resolve(ok({ tools: opts.sources ? tools(Object.keys(opts.sources)) : TOOLS }));
+    case 'tools/list': return Promise.resolve(ok({ tools: opts.sources ? tools(Object.keys(opts.sources), opts.propose ? opts.captureTargets : []) : TOOLS }));
     case 'tools/call':
-      var run = has(RUN, p.name) ? RUN[p.name] : null;
+      var run = has(RUN, p.name) && (p.name !== 'propose_capture' || typeof opts.propose === 'function') ? RUN[p.name] : null;
       if (!run) return Promise.resolve(rpcError(id, -32602, 'Unknown tool: ' + p.name));
       var args = p.arguments && typeof p.arguments === 'object' ? p.arguments : {};
       return run(args, opts).then(ok, function (e) { // defensive: the client never rejects

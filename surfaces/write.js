@@ -1,8 +1,8 @@
 /* OpenCanon write surface (step 6) — the ONE write path: a gated capture into the owner's local inbox.
  *
- * Node-only (fs, crypto). Loaded by the CLI (bin/opencanon.js `capture`) and nothing else: never by the
- * browser client (v1/canon.js stays read-only), never by the public /mcp, and not (yet) by the local
- * stdio MCP — see BRIEF.md step 6 for why the MCP gets no write tool until the CLI gate has proven itself.
+ * Node-only (fs, crypto). Loaded by the CLI (bin/opencanon.js `capture`) and, since step 7, by the local
+ * stdio MCP (surfaces/local.js) for propose() ONLY: never by the browser client (v1/canon.js stays
+ * read-only), never by the public /mcp. capture() (which can write) is reachable from the CLI alone.
  *
  * Pipeline: capture (raw text) → distill (normalise) → enrich (title, tags, urls — shown, never hidden)
  *           → merge/dedupe (against what the inbox already holds, read through the ONE client)
@@ -19,7 +19,7 @@
  * file is outside every git repository. A repo's canon (dawn-ai's ledger, a journal) is never a target:
  * OpenCanon proposes, the repo's own gate promotes.
  *
- * Contract: capture() never rejects and never writes on a failure path; it resolves to
+ * Contract: capture() and propose() never reject and never write on a failure path; capture resolves to
  *   { ok:true, target, path, verdict:'new'|'duplicate', applied, entry, line?, approve? , next? }
  *   { ok:false, target, error }
  */
@@ -93,34 +93,61 @@ function inboxState(id, s, opts) {
   });
 }
 
+// plan(id, raw, o) → the pipeline up to the gate (target check → distill → enrich → dedupe against the inbox).
+// The ONE pipeline: capture() (CLI) and propose() (local stdio MCP) both run it; neither has a copy.
+function plan(id, raw, o) {
+  var s = targetOf(id, o.local);
+  var entry = enrich(distill(raw));
+  return inboxState(id, s, o.opts).then(function (state) {
+    var base = { ok: true, target: id, path: s.path, entry: entry };
+    if (state.hashes.indexOf(entry.hash) !== -1) {
+      base.verdict = 'duplicate'; base.applied = false;
+      base.note = 'already in the inbox — nothing to write (same capture twice = one entry)';
+      return { s: s, base: base, token: null };
+    }
+    base.verdict = 'new';
+    base.diff = '+ ' + JSON.stringify(Object.assign({ at: '<stamped at apply>' }, entry));
+    return { s: s, base: base, token: approvalToken(id, entry, state) };
+  });
+}
+
 // capture(id, raw, { local, opts, apply, now }) → Promise<result>. `apply` = the approval token (or undefined = dry run).
 function capture(id, raw, o) {
   o = o || {};
-  var s;
-  return Promise.resolve().then(function () {
-    s = targetOf(id, o.local);
-    var entry = enrich(distill(raw));
-    return inboxState(id, s, o.opts).then(function (state) {
-      var base = { ok: true, target: id, path: s.path, entry: entry };
-      if (state.hashes.indexOf(entry.hash) !== -1) {
-        base.verdict = 'duplicate'; base.applied = false;
-        base.note = 'already in the inbox — nothing to write (same capture twice = one entry)';
-        return base;
-      }
-      var token = approvalToken(id, entry, state);
-      base.verdict = 'new';
-      if (o.apply === undefined) {
-        base.applied = false; base.approve = token;
-        base.diff = '+ ' + JSON.stringify(Object.assign({ at: '<stamped at apply>' }, entry));
-        base.next = 'opencanon capture ' + id + ' --apply ' + token + ' <same text>';
-        return base;
-      }
-      if (o.apply !== token) throw new Error('gate: approval "' + o.apply + '" does not match this proposal (text, target or inbox changed since it was shown) — run without --apply to see the current proposal');
-      var line = JSON.stringify(Object.assign({ at: (o.now || new Date()).toISOString() }, entry));
-      writeLine(s.path, line);
-      base.applied = true; base.line = line;
+  return Promise.resolve().then(function () { return plan(id, raw, o); }).then(function (pl) {
+    var base = pl.base;
+    if (base.verdict === 'duplicate') return base;
+    if (o.apply === undefined) {
+      base.applied = false; base.approve = pl.token;
+      base.next = 'opencanon capture ' + id + ' --apply ' + pl.token + ' <same text>';
       return base;
-    });
+    }
+    if (o.apply !== pl.token) throw new Error('gate: approval "' + o.apply + '" does not match this proposal (text, target or inbox changed since it was shown) — run without --apply to see the current proposal');
+    delete base.diff;
+    var line = JSON.stringify(Object.assign({ at: (o.now || new Date()).toISOString() }, base.entry));
+    writeLine(pl.s.path, line);
+    base.applied = true; base.line = line;
+    return base;
+  }).catch(function (e) { return { ok: false, target: id, error: String(e && e.message || e) }; });
+}
+
+// Single-quote a string for a POSIX shell, so the owner can paste the line as-is (newlines included).
+function shq(t) { return "'" + t.replace(/'/g, "'\\''") + "'"; }
+
+// propose(id, raw, { local, opts }) → Promise<{ ok, target, verdict, applied:false, entry, diff?, owner? , note? }>
+// Step 7: what an AI agent gets through the local stdio MCP tool propose_capture. Same pipeline as the CLI
+// dry run, but it never carries the approval token and never writes — there is no apply path here at all.
+// The proposal is not stored anywhere (no pending queue to drift from the inbox): `owner` is the exact CLI
+// line the owner runs to see the same proposal with its token, then applies with --apply.
+function propose(id, raw, o) {
+  o = o || {};
+  return Promise.resolve().then(function () { return plan(id, raw, o); }).then(function (pl) {
+    var b = pl.base, r = { ok: true, target: b.target, verdict: b.verdict, applied: false, entry: b.entry };
+    if (b.verdict === 'duplicate') { r.note = b.note; return r; }
+    r.diff = b.diff;
+    r.owner = 'opencanon capture ' + id + ' ' + shq(b.entry.text);
+    r.note = 'proposal only — nothing was written. The owner applies it: run the "owner" line (it shows this diff and an approval token), then the same line with --apply <token>.';
+    return r;
   }).catch(function (e) { return { ok: false, target: id, error: String(e && e.message || e) }; });
 }
 
@@ -135,4 +162,4 @@ function writeLine(p, line) {
   } finally { fs.closeSync(fd); }
 }
 
-module.exports = { MAX_CHARS: MAX_CHARS, distill: distill, dedupeKey: dedupeKey, enrich: enrich, capture: capture };
+module.exports = { MAX_CHARS: MAX_CHARS, distill: distill, dedupeKey: dedupeKey, enrich: enrich, capture: capture, propose: propose };
