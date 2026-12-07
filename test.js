@@ -19,7 +19,13 @@ const md5 = b => crypto.createHash('md5').update(b).digest('hex');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 let failed = 0, passed = 0;
-function ok(cond, name) { if (cond) passed++; else { failed++; console.error('FAIL ' + name); } }
+// In CI each failure is also a workflow annotation, readable from the public API without log access.
+const ANNOTATE = !!process.env.GITHUB_ACTIONS;
+function ok(cond, name) {
+  if (cond) { passed++; return; }
+  failed++; console.error('FAIL ' + name);
+  if (ANNOTATE) console.log('::error title=FAIL::' + String(name).replace(/%/g, '%25').replace(/\r?\n/g, '%0A'));
+}
 const read = f => fs.readFileSync(path.join(__dirname, f), 'utf8');
 const res = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => body });
 
