@@ -19,7 +19,7 @@
  * ONE client for every Dawn site (step 3), served at a stable, versioned URL:
  *   classic script  https://opencanon.dawnstudio.app/v1/canon.js   -> globalThis.OpenCanon
  *   ES module       https://opencanon.dawnstudio.app/v1/canon.mjs  -> import { read, product } ...
- *   Node / bundlers npm i github:hectorchanht/opencanon#v1.4.0    -> require('opencanon') / import
+ *   Node / bundlers npm i github:hectorchanht/opencanon#v1.5.0    -> require('opencanon') / import
  * /v1/ only ever gets contract-compatible changes (same never-reject / never-invent
  * contract, same names); a breaking change ships as /v2/ beside it. Do not copy this
  * file into another site — import it, so every site reads through one client.
@@ -189,9 +189,78 @@
     return { ruleIds: ids, refs: refs };
   }
 
+  // Step 9 — the Dawn Progress Journal's CARD source: dawn-studio `changelog.html`, whose `var ENTRIES = [ … ]`
+  // is the one entry list the page renders (Playbook "Entry format": one entry → the card here, one item in
+  // changelog/feed.xml, one section in changelog.md). → { count, cats:{cat:n}, latest:{date,slug,title} }.
+  // Strict: no ENTRIES array, non-JSON, a card missing a field, an unknown cat or a repeated slug is a format
+  // change — throw, never skip.
+  var CARD_FIELDS = ['d', 'cat', 'tag', 'slug', 'tEn', 'tZh', 'xEn', 'xZh', 'img', 'fit', 'url', 'lEn', 'lZh'];
+  var CARD_CATS = ['games', 'apps', 'infra'];
+  function cardsArray(text) {
+    if (typeof text !== 'string') throw new Error('journal-cards: not text');
+    var m = /\b(?:var|let|const)\s+ENTRIES\s*=\s*\[/.exec(text);
+    if (!m) throw new Error('journal-cards: no ENTRIES array — source format changed?');
+    var start = m.index + m[0].length - 1, depth = 0, inStr = false, esc = false, end = -1;
+    for (var i = start; i < text.length; i++) {
+      var ch = text.charAt(i);
+      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+      if (ch === '"') inStr = true;
+      else if (ch === '[' || ch === '{') depth++;
+      else if (ch === ']' || ch === '}') { depth--; if (!depth) { end = i + 1; break; } }
+    }
+    if (end < 0) throw new Error('journal-cards: ENTRIES array never closes — source format changed?');
+    var arr;
+    try { arr = JSON.parse(text.slice(start, end)); } catch (e) { throw new Error('journal-cards: ENTRIES is not JSON — source format changed?'); }
+    if (!Array.isArray(arr) || !arr.length) throw new Error('journal-cards: ENTRIES is empty — source format changed?');
+    var seen = {};
+    arr.forEach(function (c, i) {
+      CARD_FIELDS.forEach(function (f) {
+        if (!c || typeof c[f] !== 'string' || !c[f]) throw new Error('journal-cards: card #' + i + ' has no ' + f + ' — source format changed?');
+      });
+      if (CARD_CATS.indexOf(c.cat) === -1) throw new Error('journal-cards: ' + c.slug + ' has unknown cat "' + c.cat + '"');
+      if (isNaN(Date.parse(c.d))) throw new Error('journal-cards: ' + c.slug + ' has an unreadable date');
+      if (seen[c.slug]) throw new Error('journal-cards: duplicate slug ' + c.slug);
+      seen[c.slug] = 1;
+    });
+    return { list: arr, start: start, end: end };
+  }
+  function parseJournalCards(text) {
+    var a = cardsArray(text).list, cats = {}, latest = a[0];
+    a.forEach(function (c) { cats[c.cat] = (cats[c.cat] || 0) + 1; if (c.d > latest.d) latest = c; });
+    return { count: a.length, cats: cats, latest: { date: latest.d, slug: latest.slug, title: latest.tEn } };
+  }
+  // journalIndex(text) → { slugs:[...], refs:[sha256:… of inbox items a card cites in its "ref" field as
+  // "opencanon:sha256:<hex>"] }. Ids only. Throws if parseJournalCards does.
+  function journalIndex(text) {
+    var a = cardsArray(text).list, refs = [];
+    a.forEach(function (c) {
+      var m = typeof c.ref === 'string' ? /^opencanon:(sha256:[0-9a-f]{64})$/.exec(c.ref) : null;
+      if (m && refs.indexOf(m[1]) === -1) refs.push(m[1]);
+    });
+    return { slugs: a.map(function (c) { return c.slug; }), refs: refs };
+  }
+
+  // An RSS 2.0 feed (e.g. dawn-studio changelog/feed.xml, the journal's feed face): → { count, latest:{date,title,guid} }.
+  // Strict: not RSS, no item, or an item without title / guid / a readable pubDate is a format change — throw.
+  function parseFeed(text) {
+    if (typeof text !== 'string' || !/<rss\b[^>]*>[\s\S]*<channel>/.test(text)) throw new Error('rss: not an RSS feed — source format changed?');
+    var re = /<item>([\s\S]*?)<\/item>/g, m, n = 0, latest = null, latestT = -Infinity, guids = {};
+    var tag = function (b, t) { var x = new RegExp('<' + t + '\\b[^>]*>([\\s\\S]*?)</' + t + '>').exec(b); return x ? x[1].trim() : ''; };
+    while ((m = re.exec(text)) !== null) {
+      n++;
+      var title = tag(m[1], 'title'), guid = tag(m[1], 'guid'), t = Date.parse(tag(m[1], 'pubDate'));
+      if (!title || !guid || isNaN(t)) throw new Error('rss: item ' + n + ' has no title / guid / readable pubDate — source format changed?');
+      if (guids[guid]) throw new Error('rss: duplicate guid ' + guid);
+      guids[guid] = 1;
+      if (t > latestT) { latestT = t; latest = { date: new Date(t).toISOString(), title: title, guid: guid }; } // feed order: first wins a tie
+    }
+    if (!n) throw new Error('rss: no items — source format changed?');
+    return { count: n, latest: latest };
+  }
+
   // The formats a source can declare. Public sources name their parser directly; a private
   // source names a format, so the parsing always happens here, in the one client.
-  var PARSERS = { journal: parseJournal, registry: parseRegistry, ledger: parseLedger, inbox: parseInbox };
+  var PARSERS = { journal: parseJournal, registry: parseRegistry, ledger: parseLedger, inbox: parseInbox, 'journal-cards': parseJournalCards, rss: parseFeed };
   var has = function (o, k) { return !!o && Object.prototype.hasOwnProperty.call(o, k); };
 
   // read(id) → Promise<{ ok:true, source, url, fetchedAt, value } | { ok:false, source, url, error }>
@@ -238,7 +307,7 @@
       .then(function (r) { clearTimeout(timer); return r; });
   }
 
-  var api = { version: '1.4.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, inboxEntry: inboxEntry, ledgerIndex: ledgerIndex, product: product, read: read };
+  var api = { version: '1.5.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, parseJournalCards: parseJournalCards, parseFeed: parseFeed, inboxEntry: inboxEntry, ledgerIndex: ledgerIndex, journalIndex: journalIndex, product: product, read: read };
   if (root) root.OpenCanon = api;
   if (typeof module !== 'undefined' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : typeof self !== 'undefined' ? self : this);

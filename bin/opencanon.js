@@ -10,6 +10,8 @@
  *   opencanon capture <target> <text|-> [--apply <token>]   (step 6: the one gated write, local only)
  *   opencanon promote <inbox> <hash> --to <canon-id> [--rule-id <slug>] [--scope <text>]
  *                                 (step 8: prepare one item's promotion — prints the change + the target repo's gate; writes nothing)
+ *   opencanon promote <inbox> <hash> --to <journal-id> --cat … --img … --url …
+ *                                 (step 9: the same, into the Dawn Progress Journal — one entry → card + feed item + md section)
  *
  * Prints the result as JSON on stdout. Same contract as the client: never a stale or
  * invented value. Exit codes: 0 = read ok; 1 = read failed or no such product (the
@@ -22,7 +24,12 @@ const C = require('../v1/canon.js');
 const { getProduct } = require('../surfaces/mcp.js'); // the same product answer the MCP tool gives
 const L = require('../surfaces/local.js'); // the owner's private sources (local config, never public)
 const W = require('../surfaces/write.js'); // step 6: the one gated write (local inbox only)
-const P = require('../surfaces/promote.js'); // step 8: prepare a promotion (reads only; the repo's gate lands it)
+const P = require('../surfaces/promote.js'); // step 8/9: prepare a promotion (reads only; the repo's gate lands it)
+
+// step 9: the journal target's fields, flag → card field (Playbook "Entry format"). The inbox item gives the date,
+// the English title and body by default; everything else comes from these flags or the promotion is refused.
+const JOURNAL_FLAGS = { '--cat': 'cat', '--tag': 'tag', '--title-en': 'tEn', '--title-zh': 'tZh', '--text-en': 'xEn', '--text-zh': 'xZh',
+  '--img': 'img', '--fit': 'fit', '--url': 'url', '--link-en': 'lEn', '--link-zh': 'lZh', '--slug': 'slug', '--date': 'date' };
 
 function usage(local) {
   const priv = Object.keys(local.sources);
@@ -38,6 +45,10 @@ function usage(local) {
     '  opencanon capture <target> --apply <token> <text|->   write it — only with the token the proposal printed',
     '  opencanon promote <inbox> <hash> --to <canon-id> [--rule-id <slug>] [--scope <text>]',
     '                                    prepare one inbox item\'s change for a canon file + that repo\'s gate commands (writes nothing)',
+    '  opencanon promote <inbox> <hash> --to <journal-id> --cat <games|apps|infra> --tag <label> --title-zh <t> --text-zh <t>',
+    '                    --img <https 200> --fit <cover|contain> --url <https 200> --link-en <t> --link-zh <t>',
+    '                    [--title-en <t>] [--text-en <t>] [--slug <kebab>] [--date YYYY-MM-DD]',
+    '                                    prepare one Progress Journal entry: card + feed item + md section from one entry (writes nothing)',
     '  opencanon --version | --help',
     '',
     'exit: 0 ok · 1 read failed / no such product / broken private config / capture refused (never a stale or invented value; nothing written) · 2 usage error',
@@ -102,7 +113,7 @@ async function main(argv) {
   }
   if (cmd === 'promote') {
     const rest = argv.slice(1), flags = {};
-    for (const f of ['--to', '--rule-id', '--scope']) {
+    for (const f of ['--to', '--rule-id', '--scope'].concat(Object.keys(JOURNAL_FLAGS))) {
       const i = rest.indexOf(f);
       if (i === -1) continue;
       const v = rest[i + 1];
@@ -110,7 +121,9 @@ async function main(argv) {
       flags[f] = v; rest.splice(i, 2);
     }
     if (rest.length !== 2 || !flags['--to']) { process.stderr.write('opencanon: promote <inbox> <hash> --to <canon-id>\n\n' + USAGE + '\n'); return 2; }
-    return answer(await P.promote(rest[0], rest[1], { local, opts, to: flags['--to'], ruleId: flags['--rule-id'], scope: flags['--scope'] }));
+    const fields = {};
+    for (const f of Object.keys(JOURNAL_FLAGS)) if (has(flags, f)) fields[JOURNAL_FLAGS[f]] = flags[f];
+    return answer(await P.promote(rest[0], rest[1], { local, opts, to: flags['--to'], ruleId: flags['--rule-id'], scope: flags['--scope'], fields }));
   }
   process.stderr.write(USAGE + '\n');
   return 2;

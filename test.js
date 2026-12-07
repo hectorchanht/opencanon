@@ -14,7 +14,7 @@ const PUBLIC = 'https://opencanon.dawnstudio.app';
 // Sibling surfaces that read through the shared client. Each must import the published URL,
 // never carry its own copy — the live run fails if one stops doing so.
 const CONSUMERS = [{ name: 'OpenVehicle', page: 'https://openvehicle.dawnstudio.app/', uses: PUBLIC + '/v1/canon.mjs' }];
-const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'parseInbox', 'inboxEntry', 'ledgerIndex', 'product', 'read'];
+const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'parseInbox', 'parseJournalCards', 'parseFeed', 'inboxEntry', 'ledgerIndex', 'journalIndex', 'product', 'read'];
 // Step 5 fixture: a fake event ledger (shape of a private JSONL ledger; no real private content in this repo).
 const LEDGER = '{"ts":"2026-11-19T16:00:00-07:00","rule_id":"r-one","event":"stated","note":"fixture"}\n\n' +
   '{"ts":"2026-11-21T09:00:00+08:00","rule_id":"r-two","event":"verified","note":"fixture"}\n{"ts":"2026-11-20T00:00:00Z","rule_id":"r-one","event":"verified"}\n';
@@ -218,7 +218,7 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     let t = false; try { C.parseLedger(body); } catch (e) { t = /^ledger:/.test(e.message); }
     ok(t, 'ledger parser throws on format change — ' + name);
   }
-  ok(Object.keys(C.PARSERS).sort().join() === 'inbox,journal,ledger,registry' && C.PARSERS.journal === C.parseJournal, 'PARSERS names every format the client parses');
+  ok(Object.keys(C.PARSERS).sort().join() === 'inbox,journal,journal-cards,ledger,registry,rss' && C.PARSERS.journal === C.parseJournal && C.PARSERS['journal-cards'] === C.parseJournalCards && C.PARSERS.rss === C.parseFeed, 'PARSERS names every format the client parses');
   ok(Object.values(C.SOURCES).every(s => s.kind !== 'file' && /^https:\/\//.test(s.url)), 'public SOURCES hold no private (file) source');
   // read() of a file source: offline, never rejects, never invents
   const pdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-private-'));
@@ -575,6 +575,151 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(!byId(1).result.tools.some(x => /promot/.test(x.name)) && byId(2).error && byId(2).error.code === -32602 && snap(qdir) === qsnap, 'local stdio MCP (with inbox + ledger configured) lists no promote tool; calling one → "Unknown tool", nothing written');
   t = await rpc('tools/call', { name: 'promote', arguments: { inbox: 'inbox', hash: 'x', to: 'dawn-ledger' } });
   ok(t.error && t.error.code === -32602, 'public /mcp: promote → "Unknown tool"');
+
+  // --- step 9: promote into the Dawn Progress Journal — one entry → card + feed item + md section ----------------
+  // Fixture: a dawn-studio-shaped repo whose three faces are written by hand in the REAL files' layout (copied from
+  // hectorchanht/dawn-studio changelog.html / changelog/feed.xml / changelog.md), so the generator is held to it.
+  const JC1 = { d: '2026-11-30', cat: 'infra', tag: 'Dawn Studio', slug: 'progress-journal', tEn: 'This changelog is now a progress journal', tZh: '更新日誌升級做《進步誌》',
+    xEn: "Every shipped thing now gets a card — if it's not in the journal, it did not ship.", xZh: '每件出貨嘅嘢都有一張卡。', img: 'https://dawnstudio.app/og.png', fit: 'cover', url: 'https://dawnstudio.app/', lEn: 'Visit Dawn Studio', lZh: '去主頁' };
+  const JC2 = { d: '2026-11-29', cat: 'games', tag: 'Night Hunt 夜獵', slug: 'nighthunt-born', tEn: 'Night Hunt is born', tZh: '夜獵誕生', xEn: 'A & B < C.', xZh: '夜獵。',
+    img: 'https://nighthunt.dawnstudio.app/og.png', fit: 'cover', url: 'https://nighthunt.dawnstudio.app/', lEn: 'Play Night Hunt', lZh: '玩夜獵' };
+  const jcard = c => ' {\n' + Object.keys(c).map(k => '  ' + JSON.stringify(k) + ': ' + JSON.stringify(c[k])).join(',\n') + '\n }';
+  const JHTML = '<!doctype html>\n<script>\n    var ENTRIES = [\n' + jcard(JC1) + ',\n' + jcard(JC2) + '\n];\n\n    function cardHTML(it) { return it.tEn; }\n</script>\n';
+  const JITEM1 = '    <item>\n      <title>Dawn: This changelog is now a progress journal</title>\n      <link>https://dawnstudio.app/</link>\n      <guid isPermaLink="false">dawn-changelog-2026-11-30-progress-journal</guid>\n      <pubDate>Mon, 30 Nov 2026 16:00:00 -0000</pubDate>\n      <description>Every shipped thing now gets a card — if it\'s not in the journal, it did not ship.</description>\n    </item>\n';
+  const JITEM2 = '    <item>\n      <title>Night: Night Hunt is born</title>\n      <link>https://nighthunt.dawnstudio.app/</link>\n      <guid isPermaLink="false">dawn-changelog-2026-11-29-nighthunt-born</guid>\n      <pubDate>Sun, 29 Nov 2026 16:00:00 -0000</pubDate>\n      <description>A &amp; B &lt; C.</description>\n    </item>\n';
+  const JFEED = '<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0">\n  <channel>\n    <title>Dawn Studio Changelog</title>\n    <language>en</language>\n' + JITEM1 + JITEM2 + '  </channel>\n</rss>\n';
+  const JSEC1 = '## 2026-11-30 — This changelog is now a progress journal\n\n![This changelog is now a progress journal](https://dawnstudio.app/og.png)\n\nEvery shipped thing now gets a card — if it\'s not in the journal, it did not ship.\n\n[Visit Dawn Studio](https://dawnstudio.app/)\n\n';
+  const JSEC2 = '## 2026-11-29 — Night Hunt is born\n\n![Night Hunt is born](https://nighthunt.dawnstudio.app/og.png)\n\nA & B < C.\n\n[Play Night Hunt](https://nighthunt.dawnstudio.app/)\n';
+  const JMD = '# Dawn Studio — Progress Journal\n\nWhat shipped, when it shipped. Newest first.\n\n' + JSEC1 + JSEC2;
+  // client parsers on the fixture
+  const jv = C.parseJournalCards(JHTML), jf = C.parseFeed(JFEED);
+  ok(jv.count === 2 && jv.latest.slug === 'progress-journal' && jv.cats.games === 1 && jf.count === 2 && jf.latest.guid === 'dawn-changelog-2026-11-30-progress-journal' && C.parseJournal(JMD).count === 2, 'client parses the journal\'s card face (ENTRIES) and feed face (RSS) — counts + newest entry');
+  ok(JSON.stringify(C.journalIndex(JHTML)) === JSON.stringify({ slugs: ['progress-journal', 'nighthunt-born'], refs: [] }), 'journalIndex → slugs + cited opencanon refs (none yet)');
+  for (const [name, txt, re] of [['no ENTRIES', '<html></html>', /no ENTRIES/], ['card missing a field', JHTML.replace('"lZh": "去主頁"', '"lZh": ""'), /has no lZh/], ['unknown cat', JHTML.replace('"cat": "games"', '"cat": "toys"'), /unknown cat/],
+    ['duplicate slug', JHTML.replace('"slug": "nighthunt-born"', '"slug": "progress-journal"'), /duplicate slug/], ['not JSON', JHTML.replace('"d": "2026-11-29",', '"d": 2026-11-29,'), /not JSON/]]) {
+    let e = null; try { C.parseJournalCards(txt); } catch (x) { e = x; }
+    ok(e && re.test(e.message), 'journal-cards parser throws (never skips) — ' + name);
+  }
+  for (const [name, txt, re] of [['not RSS', '<html/>', /not an RSS/], ['no items', '<rss><channel></channel></rss>', /no items/], ['item without guid', JFEED.replace(/<guid[^\n]*\n/, ''), /no title \/ guid/]]) {
+    let e = null; try { C.parseFeed(txt); } catch (x) { e = x; }
+    ok(e && re.test(e.message), 'rss parser throws (never skips) — ' + name);
+  }
+  // the generator reproduces the real files' layout byte for byte
+  const jf1 = P.journalFaces(JC1), jf2 = P.journalFaces(JC2);
+  ok(jf1.card === jcard(JC1) + ',\n' && jf1.item === JITEM1 && jf1.section === JSEC1 && jf2.item === JITEM2 && P.feedDate('2026-11-30') === 'Mon, 30 Nov 2026 16:00:00 -0000', 'journalFaces(card) == the existing entry\'s card / feed item / md section, byte for byte (layout fidelity, XML-escaped feed)');
+  // the fixture repo
+  const jdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-journal-'));
+  const jrepo = path.join(jdir, 'dawn-studio'), jbox = path.join(jdir, 'inbox.jsonl'), jcfg = path.join(jdir, 'sources.json');
+  fs.mkdirSync(path.join(jrepo, '.git'), { recursive: true }); fs.mkdirSync(path.join(jrepo, 'changelog')); fs.mkdirSync(path.join(jrepo, '.github', 'dawn-gate'), { recursive: true });
+  fs.writeFileSync(path.join(jrepo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  fs.writeFileSync(path.join(jrepo, '.github', 'dawn-gate', 'check.py'), 'print("gate ok")\n');
+  fs.writeFileSync(path.join(jrepo, 'changelog.html'), JHTML); fs.writeFileSync(path.join(jrepo, 'changelog', 'feed.xml'), JFEED); fs.writeFileSync(path.join(jrepo, 'changelog.md'), JMD);
+  const jdrift = path.join(jdir, 'drift'); // a second checkout whose md face lost an entry
+  fs.mkdirSync(path.join(jdrift, '.git'), { recursive: true }); fs.mkdirSync(path.join(jdrift, 'changelog'));
+  fs.writeFileSync(path.join(jdrift, 'changelog.html'), JHTML); fs.writeFileSync(path.join(jdrift, 'changelog', 'feed.xml'), JFEED); fs.writeFileSync(path.join(jdrift, 'changelog.md'), '# J\n\n' + JSEC1);
+  const jnofeed = path.join(jdir, 'nofeed');
+  fs.mkdirSync(path.join(jnofeed, '.git'), { recursive: true }); fs.writeFileSync(path.join(jnofeed, 'changelog.html'), JHTML); fs.writeFileSync(path.join(jnofeed, 'changelog.md'), JMD);
+  const JA = 'Promote lands through the gate\nAn inbox item becomes a journal card only when its owner runs the gate.', JB = 'Night Hunt is born';
+  fs.writeFileSync(jbox, [QE(JA, '2026-12-07T18:00:00.000Z'), QE(JB, '2026-12-07T18:01:00.000Z')].join('\n') + '\n');
+  fs.writeFileSync(jcfg, JSON.stringify({ sources: {
+    inbox: { path: 'inbox.jsonl', format: 'inbox', capture: true },
+    'dawn-journal': { path: 'dawn-studio/changelog.html', format: 'journal-cards' },
+    'drift-journal': { path: 'drift/changelog.html', format: 'journal-cards' },
+    'nofeed-journal': { path: 'nofeed/changelog.html', format: 'journal-cards' },
+    'dawn-ledger': { path: qledger, format: 'ledger' } } }));
+  const jh = { a: W.enrich(JA).hash, b: W.enrich(JB).hash };
+  const IMG = 'https://opencanon.dawnstudio.app/og.png', URL1 = 'https://opencanon.dawnstudio.app/';
+  const jstub = path.join(jdir, 'stub-net.js');
+  fs.writeFileSync(jstub, 'globalThis.fetch=async(u,o)=>{const m=JSON.parse(process.env.OC_URLS||"{}");const x=m[u];if(!x)throw new Error("offline: "+u);' +
+    'return {ok:x[0]>=200&&x[0]<300,status:x[0],headers:{get:k=>k.toLowerCase()==="content-type"?x[1]:null},text:async()=>""};};\n');
+  const NET = { [IMG]: [200, 'image/png'], [URL1]: [200, 'text/html'] };
+  const jcli = (args, net) => spawnSync(process.execPath, ['--require', jstub, path.join(__dirname, 'bin/opencanon.js'), 'promote'].concat(args),
+    { encoding: 'utf8', env: Object.assign({}, process.env, { OC_URLS: JSON.stringify(net || NET), OPENCANON_TIMEOUT_MS: '2000', OPENCANON_CONFIG: jcfg }), timeout: 20000 });
+  const JFLAGS = ['--cat', 'infra', '--tag', 'OpenCanon 正典', '--title-zh', '收件匣經閘門升格入誌', '--text-zh', '收件匣一條，經擁有人執行閘門，方成進步誌一卡。', '--img', IMG, '--fit', 'cover', '--url', URL1, '--link-en', 'Open OpenCanon', '--link-zh', '開 OpenCanon'];
+  const jsnap = () => { const o = {}; const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(x => { const p = path.join(d, x.name); if (x.isDirectory()) walk(p); else o[path.relative(jdir, p)] = md5(fs.readFileSync(p)); }); walk(jdir); return JSON.stringify(o); };
+  let js0 = jsnap();
+  c = jcli(['inbox', jh.a.slice(7, 17), '--to', 'dawn-journal'].concat(JFLAGS));
+  const jj = cj(c);
+  ok(c.status === 0 && jj && jj.ok && jj.verdict === 'new' && jj.applied === false && jj.repo === jrepo && jj.file === 'changelog.html', 'promote --to dawn-journal → exit 0, verdict new, the dawn-studio repo + changelog.html named — ' + c.stderr.trim());
+  const je = jj && jj.change.entry;
+  ok(je && je.d === '2026-12-07' && je.tEn === 'Promote lands through the gate' && je.xEn === 'An inbox item becomes a journal card only when its owner runs the gate.' && je.slug === 'promote-lands-through-the-gate' && je.ref === 'opencanon:' + jh.a && je.cat === 'infra' && je.img === IMG && je.url === URL1 && je.lZh === '開 OpenCanon',
+    'entry: date/title/body/slug from the item (Edmonton day), every other field from its flag, card cites opencanon:<hash>');
+  ok(jj && Object.keys(je).join() === 'd,cat,tag,slug,tEn,tZh,xEn,xZh,img,fit,url,lEn,lZh,ref' && jj.checked.img === IMG + ' → 200' && jj.checked.url === URL1 + ' → 200', 'card keys in the journal\'s own order (+ ref); img + url checked 200 before being written in');
+  ok(jj && jj.change.faces.item.includes('<title>OpenCanon: Promote lands through the gate</title>') && jj.change.faces.item.includes('dawn-changelog-2026-12-07-promote-lands-through-the-gate') && jj.change.faces.section.indexOf('## 2026-12-07 — Promote lands through the gate\n\n![') === 0 && /--- changelog\.html\n\+  \{/.test(jj.change.diff) && /--- changelog\/feed\.xml/.test(jj.change.diff) && /--- changelog\.md/.test(jj.change.diff),
+    'change = three faces from the one entry (card, feed item, md section) + a three-file diff');
+  const jsteps = jj ? jj.gate.steps.map(x => x.cmd) : [];
+  ok(jsteps[0] === 'test "$(git branch --show-current)" = main' && jsteps[1] === 'git pull --ff-only' && /^python3 -c /.test(jsteps[2]) && /^node -e /.test(jsteps[3]) && jsteps[4] === 'python3 .github/dawn-gate/check.py .' &&
+    /^git commit -m 'journal: Promote lands through the gate \(promoted from OpenCanon inbox, [0-9a-f]{12}\)' -- 'changelog\.html' 'changelog\/feed\.xml' 'changelog\.md'$/.test(jsteps[5]) && jsteps[6] === 'git push' && / read journal \| grep -F /.test(jsteps[7]) && jj.gate.cwd === jrepo,
+    'gate = dawn-studio\'s own steps: on main → pull → insert into all three faces → read back via the client → dawn-gate check → commit those 3 files → push → live-verify');
+  ok(jsnap() === js0, 'journal promote wrote nothing: every file under the fixture (repo, .git, faces, inbox, config) byte-identical');
+  c = jcli(['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS));
+  ok(c.status === 0 && JSON.stringify(cj(c).change) === JSON.stringify(jj.change) && JSON.stringify(cj(c).gate) === JSON.stringify(jj.gate), 'promote by the full hash → the identical change (deterministic: no clock)');
+  // in-process: the 200-checks are the ONLY network calls, one GET each
+  const jcalls = [];
+  const jlocal = L.loadLocal({ HOME: jdir, OPENCANON_CONFIG: jcfg });
+  const jfields = { cat: 'infra', tag: 'OpenCanon 正典', tZh: '收件匣經閘門升格入誌', xZh: '收件匣一條。', img: IMG, fit: 'cover', url: URL1, lEn: 'Open', lZh: '開' };
+  let jr = await P.promote('inbox', jh.a, { local: jlocal, to: 'dawn-journal', fields: jfields, opts: L.localOpts(jlocal, { timeoutMs: 2000, fetch: async (u, o) => { jcalls.push(u + ' ' + o.method); return { status: 200, headers: { get: () => /png/.test(u) ? 'image/png' : 'text/html' } }; } }) });
+  ok(jr.ok && jr.verdict === 'new' && JSON.stringify(jcalls.sort()) === JSON.stringify([URL1 + ' GET', IMG + ' GET'].sort()), 'network: exactly one GET for img and one for url, nothing else (sources read offline)');
+  // the owner runs the gate's apply + read-back steps → one entry lands in all three faces, read back through the client
+  c = spawnSync('/bin/sh', ['-c', jsteps[2]], { cwd: jrepo, encoding: 'utf8' });
+  const jhtml2 = fs.readFileSync(path.join(jrepo, 'changelog.html'), 'utf8'), jfeed2 = fs.readFileSync(path.join(jrepo, 'changelog', 'feed.xml'), 'utf8'), jmd2 = fs.readFileSync(path.join(jrepo, 'changelog.md'), 'utf8');
+  ok(c.status === 0 && jhtml2 === JHTML.replace('var ENTRIES = [\n', 'var ENTRIES = [\n' + jj.change.faces.card) && jfeed2 === JFEED.replace(JITEM1, jj.change.faces.item + JITEM1) && jmd2 === JMD.replace(JSEC1, jj.change.faces.section + JSEC1),
+    'the gate\'s apply step, run by the owner, inserts exactly the prepared faces at the top of each file — ' + (c.stderr || '').trim());
+  c = spawnSync('/bin/sh', ['-c', jsteps[3]], { cwd: jrepo, encoding: 'utf8' });
+  let jrb = null; try { jrb = JSON.parse(c.stdout); } catch (e) {}
+  ok(c.status === 0 && jrb && jrb.ok && jrb.counts.cards === 3 && jrb.counts.feed === 3 && jrb.counts.md === 3, 'read-back through the one client: three faces agree (3/3/3), this entry on top of each — ' + c.stdout.trim());
+  js0 = jsnap();
+  c = spawnSync('/bin/sh', ['-c', jsteps[2]], { cwd: jrepo, encoding: 'utf8' });
+  ok(c.status !== 0 && /already cites/.test(c.stderr) && jsnap() === js0, 'the apply step run twice → refuses ("already cites"), nothing written (no double entry)');
+  c = jcli(['inbox', jh.a.slice(7, 20), '--to', 'dawn-journal'].concat(JFLAGS));
+  ok(c.status === 0 && cj(c).verdict === 'already-promoted' && !('change' in cj(c)) && !('gate' in cj(c)) && jsnap() === js0, 'promote the same item again → already-promoted (read from the card\'s ref), nothing written');
+  fs.writeFileSync(path.join(jrepo, 'changelog.md'), jmd2.replace(jj.change.faces.section, ''));
+  c = spawnSync('/bin/sh', ['-c', jsteps[3]], { cwd: jrepo, encoding: 'utf8' });
+  ok(c.status === 1 && /"ok":false/.test(c.stdout), 'read-back fails loudly (exit 1) when one face is missing the entry');
+  fs.writeFileSync(path.join(jrepo, 'changelog.html'), JHTML); fs.writeFileSync(path.join(jrepo, 'changelog', 'feed.xml'), JFEED); fs.writeFileSync(path.join(jrepo, 'changelog.md'), JMD);
+  js0 = jsnap();
+  // refusals: exit 1, nothing written
+  const without = f => { const a = JFLAGS.slice(), i = a.indexOf(f); a.splice(i, 2); return a; };
+  const swap = (f, v) => { const a = JFLAGS.slice(); a[a.indexOf(f) + 1] = v; return a; };
+  for (const [name, args, re, net] of [
+    ['unknown hash', ['inbox', 'deadbeefdeadbeef', '--to', 'dawn-journal'].concat(JFLAGS), /no inbox item/],
+    ['missing --img', ['inbox', jh.a, '--to', 'dawn-journal'].concat(without('--img')), /holds no img — pass --img/],
+    ['missing --cat --tag', ['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS.slice(4)), /holds no cat, tag — pass --cat --tag \(never invented\)/],
+    ['img not 200', ['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS), /img https:\/\/opencanon\.dawnstudio\.app\/og\.png answered HTTP 404, not 200/, { [IMG]: [404, 'text/html'], [URL1]: [200, 'text/html'] }],
+    ['url not 200', ['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS), /url https:\/\/opencanon\.dawnstudio\.app\/ answered HTTP 500/, { [IMG]: [200, 'image/png'], [URL1]: [500, ''] }],
+    ['img 200 but not an image', ['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS), /not an image/, { [IMG]: [200, 'text/html'], [URL1]: [200, 'text/html'] }],
+    ['url unreachable', ['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS), /unreachable/, { [IMG]: [200, 'image/png'] }],
+    ['img not https', ['inbox', jh.a, '--to', 'dawn-journal'].concat(swap('--img', 'http://opencanon.dawnstudio.app/og.png')), /not https/],
+    ['bad --cat', ['inbox', jh.a, '--to', 'dawn-journal'].concat(swap('--cat', 'toys')), /--cat must be/],
+    ['bad --fit', ['inbox', jh.a, '--to', 'dawn-journal'].concat(swap('--fit', 'fill')), /--fit must be/],
+    ['commit hash headline', ['inbox', jh.a, '--to', 'dawn-journal', '--title-en', 'Ship 479f711 today'].concat(JFLAGS), /commit hash or version number/],
+    ['version headline', ['inbox', jh.a, '--to', 'dawn-journal'].concat(swap('--title-zh', '正典 v1.5.0 上線')), /commit hash or version number/],
+    ['--title-zh with no Chinese', ['inbox', jh.a, '--to', 'dawn-journal'].concat(swap('--title-zh', 'English only')), /--title-zh "English only" has no Chinese/],
+    ['slug already in the journal', ['inbox', jh.b, '--to', 'dawn-journal', '--text-en', 'Born again.', '--slug', 'nighthunt-born'].concat(JFLAGS), /slug "nighthunt-born" is already in the journal/],
+    ['date older than the newest entry', ['inbox', jh.a, '--to', 'dawn-journal', '--date', '2026-11-01'].concat(JFLAGS), /older than the journal's newest entry/],
+    ['item with no body (needs --text-en)', ['inbox', jh.b, '--to', 'dawn-journal', '--slug', 'nh-again'].concat(JFLAGS), /no body after its title line/],
+    ['three faces already drifted', ['inbox', jh.a, '--to', 'drift-journal'].concat(JFLAGS), /three faces already disagree \(cards 2, feed 2, md 1\)/],
+    ['feed face missing', ['inbox', jh.a, '--to', 'nofeed-journal'].concat(JFLAGS), /cannot read "feed"/],
+    ['--rule-id on a journal target', ['inbox', jh.a, '--to', 'dawn-journal', '--rule-id', 'x-y'].concat(JFLAGS), /apply to a ledger target/],
+    ['journal flags on a ledger target', ['inbox', jh.a, '--to', 'dawn-ledger', '--cat', 'infra'], /do not apply to a ledger target/],
+    ['public journal (read-only)', ['inbox', jh.a, '--to', 'journal'].concat(JFLAGS), /public source — read-only/],
+    ['unknown target', ['inbox', jh.a, '--to', 'nope'].concat(JFLAGS), /no canon target/]
+  ]) {
+    c = jcli(args, net);
+    ok(c.status === 1 && cj(c) && cj(c).ok === false && re.test(cj(c).error) && jsnap() === js0, 'journal promote refused → exit 1, nothing written — ' + name + ' (' + (cj(c) && cj(c).error) + ')');
+  }
+  fs.writeFileSync(path.join(jrepo, 'changelog.html'), '<html>moved</html>'); js0 = jsnap();
+  c = jcli(['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS));
+  ok(c.status === 1 && /cannot read "dawn-journal": journal-cards: no ENTRIES/.test(cj(c).error) && jsnap() === js0, 'broken journal (no ENTRIES) → exit 1, never treated as empty, nothing written');
+  fs.writeFileSync(jbox, '{oops\n'); js0 = jsnap();
+  c = jcli(['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS));
+  ok(c.status === 1 && /cannot read "inbox"/.test(cj(c).error) && jsnap() === js0, 'broken inbox → exit 1, nothing written');
+  // still CLI-only: no MCP surface promotes into the journal
+  sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }, callP(2, 'promote', { inbox: 'inbox', hash: jh.a, to: 'dawn-journal' })], { OPENCANON_CONFIG: jcfg });
+  ok(!byId(1).result.tools.some(x => /promot/.test(x.name)) && byId(2).error && byId(2).error.code === -32602 && jsnap() === js0, 'local stdio MCP with a journal target configured: no promote tool, a call is "Unknown tool", nothing written');
+  ok(!/writeFile|appendFile|openSync|writeSync|mkdir|rename|unlink|rmSync|rmdir|copyFile|truncate|createWriteStream|child_process/.test(read('surfaces/promote.js').replace(P.APPLY_PY, '')), 'promote.js (journal adapter included) calls no Node write API and spawns nothing');
+  fs.rmSync(jdir, { recursive: true, force: true });
+
   fs.rmSync(qdir, { recursive: true, force: true });
 
   fs.rmSync(zdir, { recursive: true, force: true });
@@ -609,9 +754,9 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(/Step 5 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r5.en), 'STATUS + roadmap: step 5 (private sources, local) shipped');
   ok(/Step 6 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon capture/.test(i18n.statusBody.en) && /--apply/.test(i18n.statusBody.en) && /gated writes[^]*shipped 2026-12-07/i.test(i18n.r6.en), 'STATUS + roadmap: step 6 (gated writes, local) shipped');
   ok(/Step 7 \(2026-12-07\)/.test(i18n.statusBody.en) && /propose_capture/.test(i18n.statusBody.en) && /never the approval token/.test(i18n.statusBody.en) && /propose_capture[^]*shipped 2026-12-07/.test(i18n.r7.en), 'STATUS + roadmap: step 7 (agent proposes, owner applies) shipped');
-  ok(/^Step 8 shipped 2026-12-07/.test(i18n.statusBody.en) && /opencanon promote inbox HASH --to dawn-ledger/.test(i18n.statusBody.en) && /OpenCanon writes nothing/.test(i18n.statusBody.en) && /^第八步/.test(i18n.statusBody.zh) && /Promote[^]*shipped 2026-12-07/.test(i18n.r8.en) && /Journal/.test(i18n.r9.en) && /data-i18n="r9"/.test(html), 'STATUS + roadmap: step 8 (promote through the repo\'s own gate) shipped, step 9 (journal draft) next');
-  ok(/^Not built yet: a second promotion target/.test(i18n.statusNot.en) && /only propose/.test(i18n.statusNot.en) && /own gate/.test(i18n.statusNot.en), 'STATUS: promotion no longer "not built" — step 9 (journal) is; agents still only propose');
-  ok([4, 5, 6, 7, 8].every(n => new RegExp('^' + n + '\\. [^\\n]*\\*\\*shipped 2026-12-07\\*\\*', 'm').test(read('BRIEF.md'))) && /^9\. Second promotion target/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–8 shipped, step 9 (journal draft) next');
+  ok(/^Step 9 shipped 2026-12-07/.test(i18n.statusBody.en) && /opencanon promote inbox HASH --to dawn-journal/.test(i18n.statusBody.en) && /answer 200/.test(i18n.statusBody.en) && /OpenCanon writes nothing/.test(i18n.statusBody.en) && /Step 8 \(2026-12-07\)[^]*--to dawn-ledger/.test(i18n.statusBody.en) && /^第九步/.test(i18n.statusBody.zh) && /第八步（2026-12-07）/.test(i18n.statusBody.zh) && /Promote[^]*shipped 2026-12-07/.test(i18n.r8.en) && /Progress Journal[^]*shipped 2026-12-07/.test(i18n.r9.en) && /Inbox review/.test(i18n.r10.en) && /data-i18n="r10"/.test(html), 'STATUS + roadmap: step 9 (journal promotion through dawn-studio\'s gate) shipped, step 10 (inbox review) next');
+  ok(/^Not built yet: an inbox review/.test(i18n.statusNot.en) && /\(step 10\)/.test(i18n.statusNot.en) && /only propose/.test(i18n.statusNot.en) && /own gate/.test(i18n.statusNot.en), 'STATUS: the journal target no longer "not built" — step 10 (inbox review) is; agents still only propose');
+  ok([4, 5, 6, 7, 8, 9].every(n => new RegExp('^' + n + '\\. [^\\n]*\\*\\*shipped 2026-12-07\\*\\*', 'm').test(read('BRIEF.md'))) && /^10\. Inbox review/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–9 shipped, step 10 (inbox review) next');
   ok(/<link rel="canonical" href="https:\/\/opencanon\.dawnstudio\.app\/">/.test(html) && /og:image/.test(html), 'canonical + media card intact');
 
   // --- live seam ------------------------------------------------------------

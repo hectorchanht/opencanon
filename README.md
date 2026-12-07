@@ -3,7 +3,7 @@
 A canon brain anyone can run. Live: https://opencanon.dawnstudio.app/
 Founding brief (goal, name decision, first-slice spec, roadmap): [BRIEF.md](BRIEF.md)
 
-Status: step 8 live — promote: `opencanon promote <inbox> <hash> --to <canon-id>` prepares one inbox item's change for a Dawn canon file (first target: the dawn-ai rule ledger, as a `stated` event in its own format) and prints that repo's own gate commands; OpenCanon writes nothing, the owner lands it. Step 7 — an AI agent can propose a capture but never land it: the local stdio MCP server (`opencanon mcp`) has `propose_capture`, which returns the diff and the exact CLI line for the owner, never the approval token; the owner applies from the CLI. Step 6 — the first write, gated and local only: `opencanon capture <inbox> "text"` proposes (dry run, nothing written), `--apply <token>` writes one deduped line into the owner's inbox; the public page and `/mcp` have no write path. Step 5 — on the owner's machine the CLI and a local stdio MCP server (`opencanon mcp`) also read a private source (the Dawn rule ledger, offline, from a local file) through the same client; the public page and `/mcp` cannot reach it. Step 4: the same read client now has a CLI (`npx github:hectorchanht/opencanon`) and a remote read-only MCP server (`https://opencanon.dawnstudio.app/mcp`). Step 3 made the client one versioned package any Dawn site imports (OpenVehicle is the first sibling reading through it); it reads two public Dawn sources, and the page's own status comes from the product registry, not hard-coded text.
+Status: step 9 live — promote into the Dawn Progress Journal: `opencanon promote <inbox> <hash> --to <journal-id> --cat … --img … --url …` prepares one journal entry and prints its three faces (card in dawn-studio `changelog.html`, feed item, `changelog.md` section) from that one entry, image and link checked 200 first, plus dawn-studio's own gate; OpenCanon writes nothing. Step 8 — promote: `opencanon promote <inbox> <hash> --to <canon-id>` prepares one inbox item's change for a Dawn canon file (first target: the dawn-ai rule ledger, as a `stated` event in its own format) and prints that repo's own gate commands; OpenCanon writes nothing, the owner lands it. Step 7 — an AI agent can propose a capture but never land it: the local stdio MCP server (`opencanon mcp`) has `propose_capture`, which returns the diff and the exact CLI line for the owner, never the approval token; the owner applies from the CLI. Step 6 — the first write, gated and local only: `opencanon capture <inbox> "text"` proposes (dry run, nothing written), `--apply <token>` writes one deduped line into the owner's inbox; the public page and `/mcp` have no write path. Step 5 — on the owner's machine the CLI and a local stdio MCP server (`opencanon mcp`) also read a private source (the Dawn rule ledger, offline, from a local file) through the same client; the public page and `/mcp` cannot reach it. Step 4: the same read client now has a CLI (`npx github:hectorchanht/opencanon`) and a remote read-only MCP server (`https://opencanon.dawnstudio.app/mcp`). Step 3 made the client one versioned package any Dawn site imports (OpenVehicle is the first sibling reading through it); it reads two public Dawn sources, and the page's own status comes from the product registry, not hard-coded text.
 
 ## CLI
 ```sh
@@ -44,6 +44,19 @@ opencanon promote inbox 3f9a1c2b --to dawn-ledger --rule-id my-rule --scope "all
 ```
 Prints `{ verdict, entry, repo, file, change: { event, line, diff }, gate: { cwd, steps, script } }`: the change in the target's own format (a ledger `stated` event — America/Edmonton `ts`, kebab `rule_id` from the title, `scope`, a `note` quoting the item and citing `opencanon:sha256:<hash>`) and the target repo's own gate — `git pull --ff-only` → append that one line → read it back through the client → `git commit` that file only → `git push` (dawn-ai: DONE == PUSHED). The owner runs `gate.script`; OpenCanon writes nothing, anywhere. Promoting the same item again reads the target and answers `verdict: "already-promoted"` — nothing is recorded outside the target (no queue, no inbox mark). Refused with exit 1 (nothing written): unknown or ambiguous hash, a public or unknown target, a source with no promotion format, a target outside any git repo, a broken inbox or ledger, a reused `rule_id`. No MCP surface can promote.
 
+### Into the Dawn Progress Journal (step 9)
+Register dawn-studio's `changelog.html` (its siblings `changelog/feed.xml` and `changelog.md` are read beside it):
+```json
+{ "sources": { "dawn-journal": { "path": "~/repos/dawn-studio/changelog.html", "format": "journal-cards", "owner": "hectorchanht/dawn-studio" } } }
+```
+```sh
+opencanon promote inbox 3f9a1c2b --to dawn-journal --cat infra --tag "OpenCanon 正典" \
+  --title-zh "…" --text-zh "…" --img https://opencanon.dawnstudio.app/og.png --fit cover \
+  --url https://opencanon.dawnstudio.app/ --link-en "Open OpenCanon" --link-zh "開 OpenCanon"
+  # optional: --title-en / --text-en (default: the item's first line / the rest) --slug --date YYYY-MM-DD
+```
+Prints `{ verdict, entry, repo, file, checked, change: { entry, faces: { card, item, section }, ops, diff }, gate }`. One entry (Playbook "Entry format", plus `"ref": "opencanon:sha256:<hash>"`) generates all three faces in the files' own layout. `img` (an `image/*`) and `url` must answer HTTP 200 first. The gate: on `main` → `git pull --ff-only` → one `python3` step inserts the entry into all three files (refuses if already cited) → read back through the client (three faces agree, this entry on top) → `python3 .github/dawn-gate/check.py .` → commit those three files → `git push` (= deploy) → `opencanon read journal` live. Refused with exit 1 (nothing written): a field the item lacks and no flag gives, img/url not 200, a hash/version headline, a Chinese field without Chinese, bad `--cat`/`--fit`, a reused slug, a date older than the newest entry, a journal whose three faces already disagree, a broken journal or inbox. No draft PR (dawn-studio ships by pushing `main`; not approved).
+
 ## MCP (remote, read-only)
 `https://opencanon.dawnstudio.app/mcp` — Streamable HTTP, stateless, JSON responses (POST only, no SSE). Tools:
 - `read_source({ id: "journal" | "registry" })` → the client's `read(id)` result.
@@ -60,7 +73,7 @@ A failed read or an unknown slug is `isError: true` with the error — never a g
   else console.log('unreachable:', r.error);               // show the failure, no stale value
 </script>
 ```
-Node / bundlers: `npm i github:hectorchanht/opencanon#v1.4.0` → `require('opencanon')` or `import { read } from 'opencanon'`.
+Node / bundlers: `npm i github:hectorchanht/opencanon#v1.5.0` → `require('opencanon')` or `import { read } from 'opencanon'`.
 
 Why this distribution: the client has no dependencies and no build, so the cheapest single source is the URL this site already serves (Cloudflare Pages, CORS-open, deployed on every push); a git-tag install covers Node without a registry account. `/v1/` only gets contract-compatible changes; a break ships as `/v2/` beside it. Consumers are listed in `test.js` (`CONSUMERS`); the live run fails if one stops importing the shared URL.
 
@@ -71,7 +84,7 @@ Consumers today: OpenCanon's own page (`/v1/canon.js`), and OpenVehicle (https:/
 - `v1/canon.mjs` — ES module face: imports `./canon.js` and re-exports it (no second copy of the logic).
 - `bin/opencanon.js` — the CLI (`package.json` `bin`), a thin wrapper over `v1/canon.js`.
 - `surfaces/mcp.js` — the MCP server logic (JSON-RPC, tools, HTTP handler), a thin wrapper over `v1/canon.js`; `getProduct` here is the one product answer both CLI and MCP give.
-- `surfaces/promote.js` — Node-only, read-only (step 8): prepares a promotion — the target-format change + the repo's gate commands. Loaded by the CLI alone.
+- `surfaces/promote.js` — Node-only, read-only (steps 8–9): prepares a promotion — the target-format change + the repo's gate commands; adapters `ledger` and `journal-cards` (the latter's only network use: the img/url 200 checks). Loaded by the CLI alone.
 - `surfaces/repo.js` — `gitRoot` + shell quoting, shared by `write.js` and `promote.js`.
 - `surfaces/local.js` — Node-only: loads the owner's private source list (local config) and serves the stdio MCP (`opencanon mcp`), including `propose_capture` (it calls `write.js` `propose()` only, never `capture()`); holds no parser. Never loaded by the public `/mcp`.
 - `functions/mcp.js` — Cloudflare Pages Function serving `/mcp` from `surfaces/mcp.js` (same deploy as the page).
