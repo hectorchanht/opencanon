@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // OpenCanon seam tests. `node test.js` (offline) · `node test.js --live` (also reads the real canon source).
-// Every test fails if its seam breaks: parser, read() failure paths, page wiring, and the live source.
+// Every test fails if its seam breaks: parser, read() failure paths, CLI exit codes, MCP protocol, page wiring,
+// and live: the source, the published client, the deployed /mcp endpoint, the CLI and npx from GitHub.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -109,6 +110,97 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(/^import '\.\/canon\.js';$/m.test(read('v1/canon.mjs')) && !/function parse|fetchImpl/.test(read('v1/canon.mjs')), 'ES module wraps canon.js, holds no second copy of the logic');
   ok(typeof require('opencanon').read === 'function' && (await import('opencanon')).read === esm.read, 'package exports map resolves for require + import');
 
+  // --- step 4: CLI + MCP read surfaces over the SAME client ----------------------
+  const NO_COPY = /function parse(Journal|Registry)|fetchImpl|JSON\.parse\(text\)|##\\s\+/;
+  ok(!NO_COPY.test(read('bin/opencanon.js')) && /require\('\.\.\/v1\/canon\.js'\)/.test(read('bin/opencanon.js')), 'CLI reads through v1/canon.js, holds no copy of the parsers');
+  ok(!NO_COPY.test(read('surfaces/mcp.js')) && /require\('\.\.\/v1\/canon\.js'\)/.test(read('surfaces/mcp.js')), 'MCP surface reads through v1/canon.js, holds no copy of the parsers');
+  ok(/^import M from '\.\.\/surfaces\/mcp\.js';$/m.test(read('functions/mcp.js')) && /M\.handle\(ctx\.request, ctx\.env\)/.test(read('functions/mcp.js')), 'Pages Function /mcp is a thin wrapper over surfaces/mcp.js');
+  ok(pkg.bin && pkg.bin.opencanon === 'bin/opencanon.js' && /^#!\/usr\/bin\/env node/.test(read('bin/opencanon.js')), 'package.json bin → bin/opencanon.js (npx github:hectorchanht/opencanon)');
+  ok(['v1/', 'bin/', 'surfaces/'].every(f => pkg.files.includes(f)), 'package files ship the client, the CLI and the surface it needs');
+  ok((fs.statSync(path.join(__dirname, 'bin/opencanon.js')).mode & 0o111) !== 0, 'CLI is executable');
+
+  // CLI exit codes: run the REAL binary in a child process; a preload stubs fetch per mode.
+  const { spawnSync } = require('child_process');
+  const sdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-cli-'));
+  const stub = path.join(sdir, 'stub.js');
+  fs.writeFileSync(stub, 'const R=' + JSON.stringify(REGISTRY) + ',J=' + JSON.stringify(JOURNAL) + ';\n' +
+    'const res=(s,b)=>({ok:s>=200&&s<300,status:s,text:async()=>b});\n' +
+    'globalThis.fetch=async u=>{const m=process.env.OC_STUB;' +
+    'if(m==="throw")throw new Error("offline");if(m==="500")return res(500,"");if(m==="format")return res(200,"<html>moved</html>");' +
+    'if(m==="hang")return new Promise(()=>{});return res(200,/products/.test(u)?R:J);};\n');
+  const cli = (args, mode) => spawnSync(process.execPath, ['--require', stub, path.join(__dirname, 'bin/opencanon.js')].concat(args),
+    { encoding: 'utf8', env: Object.assign({}, process.env, { OC_STUB: mode || 'ok', OPENCANON_TIMEOUT_MS: '300' }), timeout: 20000 });
+  const cj = r => { try { return JSON.parse(r.stdout); } catch (e) { return null; } };
+  let c = cli(['read', 'registry']);
+  ok(c.status === 0 && cj(c) && cj(c).ok && cj(c).value.count === 2, 'CLI read registry → exit 0 + the value');
+  c = cli(['read', 'journal']);
+  ok(c.status === 0 && cj(c).value.latest.date === '2026-11-30', 'CLI read journal → exit 0 + latest entry');
+  c = cli(['product', 'opencanon']);
+  ok(c.status === 0 && cj(c).product.status === 'building' && cj(c).statusMeaning === 'public home up', 'CLI product <slug> → exit 0 + entry + status meaning');
+  c = cli(['product', 'missing']);
+  ok(c.status === 1 && cj(c).ok === false && !('product' in cj(c)) && /no entry/.test(c.stderr), 'CLI product <unknown> → exit 1, "no entry", nothing invented');
+  for (const mode of ['throw', '500', 'format', 'hang']) {
+    for (const args of [['read', 'registry'], ['read', 'journal'], ['product', 'opencanon']]) {
+      c = cli(args, mode);
+      ok(c.status === 1 && cj(c) && cj(c).ok === false && !('value' in cj(c)) && !('product' in cj(c)) && c.stderr.length > 0,
+        'CLI ' + args.join(' ') + ' with source ' + mode + ' → exit 1 + explicit failure, no value');
+    }
+  }
+  for (const args of [[], ['read'], ['read', 'nope'], ['frobnicate'], ['product', 'a', 'b']])
+    ok(cli(args).status === 2, 'CLI usage error → exit 2: ' + (args.join(' ') || '(no args)'));
+  ok(cli(['--version']).stdout.trim() === C.version, 'CLI --version == client version');
+  c = cli(['sources']);
+  ok(c.status === 0 && JSON.stringify(cj(c).map(s => s.url)) === JSON.stringify(Object.values(C.SOURCES).map(s => s.url)), 'CLI sources → exit 0 + the client\'s source URLs');
+  ok(cli(['--help']).status === 0, 'CLI --help → exit 0');
+  fs.rmSync(sdir, { recursive: true, force: true });
+
+  // MCP: protocol + tools, through the real HTTP handler, with a stubbed source.
+  const M = require('./surfaces/mcp.js');
+  const stubFetch = mode => async u => {
+    if (mode === 'throw') throw new Error('offline');
+    if (mode === 'hang') return new Promise(() => {});
+    return res(200, /products/.test(u) ? REGISTRY : JOURNAL);
+  };
+  const post = (body, mode) => M.handle(new Request('https://x/mcp', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) }), { CF_PAGES_COMMIT_SHA: 'abc' }, stubFetch(mode));
+  const rpc = async (method, params, mode) => (await (await post({ jsonrpc: '2.0', id: 7, method, params }, mode)).json());
+  const init = await rpc('initialize', { protocolVersion: '2025-06-18' });
+  ok(init.result.protocolVersion === '2025-06-18' && init.result.serverInfo.name === 'opencanon' && init.result.serverInfo.version === C.version && init.result.capabilities.tools, 'MCP initialize → server info + tools capability');
+  const tl = await rpc('tools/list');
+  ok(JSON.stringify(tl.result.tools.map(t => t.name)) === '["read_source","get_product"]' && tl.result.tools.every(t => t.annotations.readOnlyHint && t.inputSchema.required.length === 1), 'MCP tools/list → read_source + get_product, read-only');
+  ok(JSON.stringify(tl.result.tools[0].inputSchema.properties.id.enum) === JSON.stringify(Object.keys(C.SOURCES)), 'MCP read_source ids come from the client\'s SOURCES (no second list)');
+  const call = (name, args, mode) => rpc('tools/call', { name, arguments: args }, mode).then(j => j.result);
+  let t = await call('read_source', { id: 'registry' });
+  ok(!t.isError && t.structuredContent.ok && t.structuredContent.value.count === 2 && JSON.parse(t.content[0].text).value.count === 2, 'MCP read_source registry → the value (text + structuredContent)');
+  t = await call('get_product', { slug: 'opencanon' });
+  ok(!t.isError && t.structuredContent.product.descZh === '正史腦' && t.structuredContent.statusMeaning === 'public home up', 'MCP get_product → the entry');
+  t = await call('get_product', { slug: 'missing' });
+  ok(t.isError && /no entry/.test(t.structuredContent.error) && !('product' in t.structuredContent), 'MCP get_product <unknown> → isError "no entry", nothing invented');
+  t = await call('read_source', { id: 'nope' });
+  ok(t.isError && /unknown source/.test(t.structuredContent.error), 'MCP read_source <unknown id> → isError');
+  for (const mode of ['throw', 'hang']) {
+    if (mode === 'hang') { // the client's own 8 s timeout; drive mcpOne directly with a short one
+      const r = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_source', arguments: { id: 'journal' } } }, { fetch: stubFetch('hang'), timeoutMs: 50 });
+      ok(r.result.isError && /timed out/.test(r.result.structuredContent.error) && !('value' in r.result.structuredContent), 'MCP read_source with source timeout → isError, no value');
+      continue;
+    }
+    for (const [n, a] of [['read_source', { id: 'registry' }], ['read_source', { id: 'journal' }], ['get_product', { slug: 'opencanon' }]]) {
+      t = await call(n, a, mode);
+      ok(t.isError && t.structuredContent.ok === false && t.structuredContent.error && !('value' in t.structuredContent) && !('product' in t.structuredContent), 'MCP ' + n + ' with source ' + mode + ' → isError + error, no value');
+    }
+  }
+  ok((await rpc('tools/call', { name: 'write_thing', arguments: {} })).error.code === -32602, 'MCP unknown tool → -32602 (no write tools)');
+  ok((await rpc('nope/method')).error.code === -32601, 'MCP unknown method → -32601');
+  let h = await post('{oops');
+  ok(h.status === 400 && (await h.json()).error.code === -32700, 'MCP bad JSON → 400 / -32700');
+  h = await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  ok(h.status === 202, 'MCP notification → 202, no body');
+  h = await M.handle(new Request('https://x/mcp'), {});
+  ok(h.status === 405 && /POST/.test(h.headers.get('allow')), 'MCP GET → 405 (no SSE stream), Allow: POST');
+  h = await post({ jsonrpc: '2.0', id: 1, method: 'ping' });
+  ok(h.headers.get('access-control-allow-origin') === '*' && h.headers.get('x-opencanon-version') === 'abc', 'MCP is CORS-open and names its deployed commit');
+  const bt = await (await post([{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', id: 2, method: 'tools/list' }])).json();
+  ok(Array.isArray(bt) && bt.length === 2 && bt[1].result.tools.length === 2, 'MCP batch → array of responses');
+
   // --- page wiring ----------------------------------------------------------
   const html = read('index.html');
   const i18n = JSON.parse(/const I18N=(\{.*?\});\n/.exec(html)[1]);
@@ -131,6 +223,9 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(html.includes('https://github.com/hectorchanht/opencanon/blob/main/BRIEF.md'), 'STATUS links the founding brief');
   ok(fs.existsSync(path.join(__dirname, 'BRIEF.md')) && /Decision: OpenCanon/.test(read('BRIEF.md')), 'brief filed with the naming decision');
   ok(!/nothing is built or runnable yet/i.test(html), 'STATUS no longer claims nothing is built');
+  ok(/npx github:hectorchanht\/opencanon/.test(i18n.statusBody.en) && /opencanon\.dawnstudio\.app\/mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r4.en), 'STATUS + roadmap name the CLI and the /mcp endpoint (step 4 shipped)');
+  ok(!/CLI|MCP server,/.test(i18n.statusNot.en.split('.')[0]), 'STATUS no longer lists the CLI / MCP as not built');
+  ok(/^4\. CLI and MCP[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^5\. Private sources/m.test(read('BRIEF.md')), 'BRIEF roadmap: step 4 shipped, step 5 next');
   ok(/<link rel="canonical" href="https:\/\/opencanon\.dawnstudio\.app\/">/.test(html) && /og:image/.test(html), 'canonical + media card intact');
 
   // --- live seam ------------------------------------------------------------
@@ -179,6 +274,47 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     fs.rmSync(dir, { recursive: true, force: true });
     const old = await fetch(PUBLIC + '/canon.js', { cache: 'no-store' });
     ok(old.ok && new URL(old.url).pathname === '/v1/canon.js', 'LIVE: old /canon.js lands on /v1/canon.js (' + old.url + ')');
+    // --- LIVE MCP seam: the DEPLOYED /mcp endpoint lists its tools and answers a call ---
+    // --wait-deploy: wait until /mcp names this commit (x-opencanon-version = CF_PAGES_COMMIT_SHA).
+    const sha = process.env.GITHUB_SHA || '';
+    const live = async body => {
+      try {
+        const r = await fetch(PUBLIC + '/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify(body) });
+        return { r, j: await r.json().catch(() => null) };
+      } catch (e) { return { r: null, j: null, e }; }
+    };
+    let lt;
+    for (let i = 0, wait = process.argv.includes('--wait-deploy') && sha; ; i++) {
+      lt = await live({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      const at = lt.r && lt.r.headers.get('x-opencanon-version');
+      if (!wait || at === sha || i >= 40) break;
+      console.log('waiting for /mcp to serve ' + sha.slice(0, 7) + ' (now ' + (at || 'none') + ') … (' + (i + 1) + ')'); await sleep(15000);
+    }
+    if (sha) ok(lt.r && lt.r.headers.get('x-opencanon-version') === sha, 'LIVE: /mcp serves this commit (' + (lt.r && lt.r.headers.get('x-opencanon-version')) + ')');
+    ok(lt.r && lt.r.status === 200 && lt.j && JSON.stringify(lt.j.result.tools.map(x => x.name)) === '["read_source","get_product"]', 'LIVE: /mcp tools/list → read_source + get_product (HTTP ' + (lt.r && lt.r.status) + ')');
+    const lp = await live({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_product', arguments: { slug: 'opencanon' } } });
+    const lps = lp.j && lp.j.result && lp.j.result.structuredContent;
+    ok(lps && lp.j.result.isError === false && lps.product.slug === 'opencanon' && lps.url === C.SOURCES.registry.url, 'LIVE: /mcp tools/call get_product opencanon → the live registry entry — ' + JSON.stringify(lps && (lps.error || lps.product.status)));
+    const ls = await live({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'read_source', arguments: { id: 'journal' } } });
+    const lss = ls.j && ls.j.result && ls.j.result.structuredContent;
+    ok(lss && lss.ok && lss.value.count >= 1 && /^\d{4}-\d{2}-\d{2}$/.test(lss.value.latest.date), 'LIVE: /mcp tools/call read_source journal → parsed journal — ' + JSON.stringify(lss && (lss.error || lss.value.latest)));
+    const lm2 = await live({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_product', arguments: { slug: 'no-such-product-xyz' } } });
+    ok(lm2.j && lm2.j.result.isError === true && /no entry/.test(lm2.j.result.structuredContent.error), 'LIVE: /mcp get_product <unknown> → isError "no entry" (never invented)');
+    if (lp.j) console.log('live: /mcp get_product opencanon = ' + (lps && lps.product ? lps.product.status : lps && lps.error));
+
+    // --- LIVE CLI seam: the binary reads the real source; exit 0 only when it did ---
+    const lc = spawnSync(process.execPath, [path.join(__dirname, 'bin/opencanon.js'), 'product', 'opencanon'], { encoding: 'utf8', env: Object.assign({}, process.env, { OPENCANON_TIMEOUT_MS: '15000' }), timeout: 30000 });
+    let lcj = null; try { lcj = JSON.parse(lc.stdout); } catch (e) {}
+    ok(lc.status === 0 && lcj && lcj.product.slug === 'opencanon', 'LIVE: CLI product opencanon → exit 0 + live entry — ' + lc.stderr.trim());
+    // npx from GitHub: what a stranger types. Pinned to this commit in CI (GITHUB_SHA), main otherwise.
+    const ref = sha || 'main';
+    const ncache = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-npx-')); // fresh cache: never a stale install
+    const nx = spawnSync('npm', ['exec', '--yes', '--package=github:hectorchanht/opencanon#' + ref, '--', 'opencanon', 'read', 'registry'],
+      { encoding: 'utf8', timeout: 180000, cwd: ncache, env: Object.assign({}, process.env, { npm_config_cache: ncache, OPENCANON_TIMEOUT_MS: '15000' }) });
+    fs.rmSync(ncache, { recursive: true, force: true });
+    let nxj = null; try { nxj = JSON.parse(nx.stdout); } catch (e) {}
+    ok(nx.status === 0 && nxj && nxj.ok && !!C.product(nxj.value, 'opencanon'), 'LIVE: npx github:hectorchanht/opencanon#' + ref.slice(0, 7) + ' read registry → exit 0 + live registry — ' + (nx.stderr || '').trim().split('\n').slice(-2).join(' | '));
+
     // --- LIVE sibling seam: each consumer still reads through the shared client ---
     for (const c of CONSUMERS) {
       let h = ''; try { const r = await fetch(c.page, { cache: 'no-store' }); h = r.ok ? await r.text() : ''; } catch (e) {}

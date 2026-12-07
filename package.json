@@ -8,7 +8,8 @@
     ".": { "import": "./v1/canon.mjs", "require": "./v1/canon.js" },
     "./v1": { "import": "./v1/canon.mjs", "require": "./v1/canon.js" }
   },
-  "files": ["v1/"],
+  "bin": { "opencanon": "bin/opencanon.js" },
+  "files": ["v1/", "bin/", "surfaces/"],
   "repository": { "type": "git", "url": "git+https://github.com/hectorchanht/opencanon.git" },
   "homepage": "https://opencanon.dawnstudio.app/",
   "scripts": { "test": "node test.js" }
