@@ -19,6 +19,8 @@ Node / bundlers: `npm i github:hectorchanht/opencanon#v1.0.0` → `require('open
 
 Why this distribution: the client has no dependencies and no build, so the cheapest single source is the URL this site already serves (Cloudflare Pages, CORS-open, deployed on every push); a git-tag install covers Node without a registry account. `/v1/` only gets contract-compatible changes; a break ships as `/v2/` beside it. Consumers are listed in `test.js` (`CONSUMERS`); the live run fails if one stops importing the shared URL.
 
+Consumers today: OpenCanon's own page (`/v1/canon.js`), and OpenVehicle (https://openvehicle.dawnstudio.app/, STATUS card — its registry status line imports `/v1/canon.mjs`; live since 2026-12-07, hectorchanht/openvehicle `0039a1e`).
+
 ## Files
 - `v1/canon.js` — the read-only store (the ONE client): a registry of canon sources and `read(id)`. No build, no dependencies. Classic script → `globalThis.OpenCanon`; CommonJS → `module.exports`.
 - `v1/canon.mjs` — ES module face: imports `./canon.js` and re-exports it (no second copy of the logic).
