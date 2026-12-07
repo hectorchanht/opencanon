@@ -871,6 +871,11 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     }
   }
 
+  // unit tests for paths reached here only end to end (test-units.js; also runnable alone)
+  const units = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'test-units.js')], { encoding: 'utf8', timeout: 60000 });
+  if (units.stderr) process.stderr.write(units.stderr);
+  ok(units.status === 0, 'test-units.js passes — ' + (units.stdout || '').trim());
+
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 })();
