@@ -19,7 +19,7 @@
  * ONE client for every Dawn site (step 3), served at a stable, versioned URL:
  *   classic script  https://opencanon.dawnstudio.app/v1/canon.js   -> globalThis.OpenCanon
  *   ES module       https://opencanon.dawnstudio.app/v1/canon.mjs  -> import { read, product } ...
- *   Node / bundlers npm i github:hectorchanht/opencanon#v1.2.0    -> require('opencanon') / import
+ *   Node / bundlers npm i github:hectorchanht/opencanon#v1.4.0    -> require('opencanon') / import
  * /v1/ only ever gets contract-compatible changes (same never-reject / never-invent
  * contract, same names); a breaking change ships as /v2/ beside it. Do not copy this
  * file into another site — import it, so every site reads through one client.
@@ -149,6 +149,46 @@
     return { count: hashes.length, hashes: hashes, tags: tags, latest: latest };
   }
 
+  // Step 8 (promote) helpers — pure, Node and browser alike; read() itself is unchanged and still returns
+  // no captured text. They exist so the owner's local `opencanon promote` can see ONE item and the target's
+  // ids through this client's own parsers (no second parser in the surface). Both validate strictly first.
+  //
+  // inboxEntry(text, ref) → the one inbox item whose hash is `ref` (sha256:<64 hex>, or a unique prefix of
+  // >= 8 hex chars, with or without "sha256:"): { at, hash, title, text, tags, urls, via }. Throws on a broken
+  // inbox (parseInbox), a malformed ref, no match or an ambiguous prefix — never a guess.
+  function inboxEntry(text, ref) {
+    parseInbox(text);
+    var h = typeof ref === 'string' ? ref.trim().toLowerCase().replace(/^sha256:/, '') : '';
+    if (!/^[0-9a-f]{8,64}$/.test(h)) throw new Error('hash: give sha256:<hex> or at least 8 hex chars of it');
+    var hit = [];
+    text.split(/\r?\n/).forEach(function (l) {
+      if (!l.trim()) return;
+      var e = JSON.parse(l);
+      if (e.hash.indexOf('sha256:' + h) === 0) hit.push(e);
+    });
+    if (!hit.length) throw new Error('no inbox item sha256:' + h + (h.length < 64 ? '…' : ''));
+    if (hit.length > 1) throw new Error('hash prefix ' + h + ' is ambiguous (' + hit.length + ' items) — give more of it');
+    var e = hit[0];
+    return { at: e.at, hash: e.hash, title: typeof e.title === 'string' ? e.title : e.text.split('\n')[0], text: e.text,
+      tags: Array.isArray(e.tags) ? e.tags : [], urls: Array.isArray(e.urls) ? e.urls : [], via: e.via || null };
+  }
+
+  // ledgerIndex(text) → { ruleIds:[...distinct], refs:[sha256:… of inbox items an event's note cites as
+  // "opencanon:sha256:<hex>"] }. Ids and hashes only — note text never comes back. Throws if parseLedger does.
+  function ledgerIndex(text) {
+    parseLedger(text);
+    var ids = [], refs = [];
+    text.split(/\r?\n/).forEach(function (l) {
+      if (!l.trim()) return;
+      var e = JSON.parse(l);
+      if (ids.indexOf(e.rule_id) === -1) ids.push(e.rule_id);
+      (typeof e.note === 'string' ? e.note.match(/opencanon:sha256:[0-9a-f]{64}/g) || [] : []).forEach(function (m) {
+        var x = m.slice('opencanon:'.length); if (refs.indexOf(x) === -1) refs.push(x);
+      });
+    });
+    return { ruleIds: ids, refs: refs };
+  }
+
   // The formats a source can declare. Public sources name their parser directly; a private
   // source names a format, so the parsing always happens here, in the one client.
   var PARSERS = { journal: parseJournal, registry: parseRegistry, ledger: parseLedger, inbox: parseInbox };
@@ -198,7 +238,7 @@
       .then(function (r) { clearTimeout(timer); return r; });
   }
 
-  var api = { version: '1.3.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, product: product, read: read };
+  var api = { version: '1.4.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, inboxEntry: inboxEntry, ledgerIndex: ledgerIndex, product: product, read: read };
   if (root) root.OpenCanon = api;
   if (typeof module !== 'undefined' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : typeof self !== 'undefined' ? self : this);

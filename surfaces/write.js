@@ -28,6 +28,8 @@ var fs = require('fs');
 var path = require('path');
 var crypto = require('crypto');
 var C = require('../v1/canon.js');
+var R = require('./repo.js'); // gitRoot + shq, shared with the promote surface
+var gitRoot = R.gitRoot, shq = R.shq;
 
 var MAX_CHARS = 8000;
 var sha256 = function (s) { return crypto.createHash('sha256').update(s, 'utf8').digest('hex'); };
@@ -63,13 +65,6 @@ function approvalToken(target, entry, state) {
   return sha256(JSON.stringify([target, entry.hash, entry.title, entry.tags, entry.urls, entry.text, entry.via, state.count, state.latest])).slice(0, 16);
 }
 
-// The nearest enclosing git work tree of p (a dir), or null.
-function gitRoot(dir) {
-  for (var d = dir; ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.git'))) return d;
-    if (path.dirname(d) === d) return null;
-  }
-}
 
 // Is `id` a capture target on this machine? → the source, or throws with why not.
 function targetOf(id, local) {
@@ -131,8 +126,6 @@ function capture(id, raw, o) {
   }).catch(function (e) { return { ok: false, target: id, error: String(e && e.message || e) }; });
 }
 
-// Single-quote a string for a POSIX shell, so the owner can paste the line as-is (newlines included).
-function shq(t) { return "'" + t.replace(/'/g, "'\\''") + "'"; }
 
 // propose(id, raw, { local, opts }) → Promise<{ ok, target, verdict, applied:false, entry, diff?, owner? , note? }>
 // Step 7: what an AI agent gets through the local stdio MCP tool propose_capture. Same pipeline as the CLI

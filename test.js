@@ -14,7 +14,7 @@ const PUBLIC = 'https://opencanon.dawnstudio.app';
 // Sibling surfaces that read through the shared client. Each must import the published URL,
 // never carry its own copy — the live run fails if one stops doing so.
 const CONSUMERS = [{ name: 'OpenVehicle', page: 'https://openvehicle.dawnstudio.app/', uses: PUBLIC + '/v1/canon.mjs' }];
-const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'parseInbox', 'product', 'read'];
+const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'parseInbox', 'inboxEntry', 'ledgerIndex', 'product', 'read'];
 // Step 5 fixture: a fake event ledger (shape of a private JSONL ledger; no real private content in this repo).
 const LEDGER = '{"ts":"2026-11-19T16:00:00-07:00","rule_id":"r-one","event":"stated","note":"fixture"}\n\n' +
   '{"ts":"2026-11-21T09:00:00+08:00","rule_id":"r-two","event":"verified","note":"fixture"}\n{"ts":"2026-11-20T00:00:00Z","rule_id":"r-one","event":"verified"}\n';
@@ -489,6 +489,94 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(t.error && t.error.code === -32602, 'public /mcp: propose_capture → "Unknown tool"');
   t = await M.mcpOne(callP(9, 'propose_capture', { target: 'inbox', text: 'x' }), { sources: L.loadLocal({ HOME: zdir, OPENCANON_CONFIG: zcfg }).sources, captureTargets: ['inbox'] });
   ok(t.error && t.error.code === -32602, 'mcpOne without a propose function (the public path) → propose_capture does not exist, even given a capture source');
+  // --- step 8: promote — prepare one inbox item's change for a canon file + that repo's own gate ----------
+  const P = require('./surfaces/promote.js');
+  ok(C.inboxEntry && C.ledgerIndex && typeof C.inboxEntry === 'function', 'client exports inboxEntry + ledgerIndex (pure parsers; read() unchanged)');
+  ok(P.zonedIso('2026-12-07T18:00:00.000Z', 'America/Edmonton') === '2026-12-07T11:00:00-07:00' && P.zonedIso('2026-07-01T18:00:30Z', 'America/Edmonton') === '2026-07-01T12:00:30-06:00', 'ledger ts: ISO with the America/Edmonton offset, DST-aware (-07:00 / -06:00)');
+  ok(P.slug('Gate first, then write #opencanon https://x.example/a') === 'gate-first-then-write' && P.slug('完全中文') === '' && P.slug('a '.repeat(50)).length <= 60, 'rule_id slug: kebab-case, links + #tags dropped, CJK-only → empty (needs --rule-id), <= 60 chars');
+  ok(P.ledgerLine({ ts: 't', rule_id: 'r', note: '中' }) === '{"ts": "t", "rule_id": "r", "note": "中"}', 'ledger line uses the target\'s own separators (", " + ": ", raw UTF-8)');
+  const qdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-promote-'));
+  const qrepo = path.join(qdir, 'dawn-ai'), qledger = path.join(qrepo, 'ledger', 'rule-ledger.jsonl'), qbox = path.join(qdir, 'box', 'inbox.jsonl'), qcfg = path.join(qdir, 'sources.json');
+  fs.mkdirSync(path.join(qrepo, '.git'), { recursive: true }); fs.mkdirSync(path.dirname(qledger), { recursive: true }); fs.mkdirSync(path.dirname(qbox), { recursive: true });
+  fs.writeFileSync(path.join(qrepo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  fs.writeFileSync(qledger, LEDGER);
+  fs.writeFileSync(path.join(qdir, 'loose-ledger.jsonl'), LEDGER);
+  const QE = (text, at) => { const e = W.enrich(text); return JSON.stringify(Object.assign({ at }, e)); };
+  const QA = "Seams fail loudly #canon\nA broken seam turns CI red, it's never silent.", QB = 'R one', QC = '完全中文的規則';
+  fs.writeFileSync(qbox, [QE(QA, '2026-12-07T18:00:00.000Z'), QE(QB, '2026-12-07T18:01:00.000Z'), QE(QC, '2026-12-07T18:02:00.000Z')].join('\n') + '\n');
+  fs.writeFileSync(path.join(qdir, 'broken-inbox.jsonl'), '{oops\n');
+  fs.writeFileSync(path.join(qrepo, 'ledger', 'broken.jsonl'), '{"ts":"x"}\n');
+  fs.writeFileSync(qcfg, JSON.stringify({ sources: {
+    inbox: { path: 'box/inbox.jsonl', format: 'inbox', capture: true },
+    'dawn-ledger': { path: 'dawn-ai/ledger/rule-ledger.jsonl', format: 'ledger' },
+    'loose-ledger': { path: 'loose-ledger.jsonl', format: 'ledger' },
+    'broken-ledger': { path: 'dawn-ai/ledger/broken.jsonl', format: 'ledger' },
+    'broken-inbox': { path: 'broken-inbox.jsonl', format: 'inbox' },
+    'missing-inbox': { path: 'nope.jsonl', format: 'inbox' } } }));
+  const qenv = { OPENCANON_CONFIG: qcfg };
+  const qh = { a: W.enrich(QA).hash, b: W.enrich(QB).hash, c: W.enrich(QC).hash };
+  // a byte snapshot of every file under the fixture root (the repo, its .git, the inbox, the config)
+  const snap = dir => { const o = {}; const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(x => { const p = path.join(d, x.name); if (x.isDirectory()) walk(p); else o[path.relative(qdir, p)] = md5(fs.readFileSync(p)); }); walk(dir); return JSON.stringify(o); };
+  const pro = args => cli(['promote'].concat(args), 'throw', qenv);
+  let qsnap = snap(qdir);
+  c = pro(['inbox', qh.a.slice(7, 15), '--to', 'dawn-ledger']);
+  let pj = cj(c);
+  ok(c.status === 0 && pj && pj.ok && pj.verdict === 'new' && pj.applied === false && pj.entry.hash === qh.a && pj.repo === qrepo && pj.file === path.join('ledger', 'rule-ledger.jsonl'), 'promote <inbox> <8-hex prefix> --to dawn-ledger → exit 0, verdict new, the target repo + file named');
+  const qev = pj && pj.change.event;
+  ok(qev && qev.ts === '2026-12-07T11:00:00-07:00' && qev.rule_id === 'seams-fail-loudly' && qev.event === 'stated' && /opencanon:sha256:[0-9a-f]{64}/.test(qev.note) && qev.note.includes(QA) && Object.keys(qev).join() === 'ts,rule_id,event,scope,note', 'change = a ledger "stated" event in the target\'s format: Edmonton ts, slug rule_id, scope, note quoting the item + citing opencanon:<hash>');
+  ok(pj && pj.change.diff === '+ ' + pj.change.line && C.parseLedger(LEDGER + pj.change.line + '\n').count === C.parseLedger(LEDGER).count + 1, 'the prepared line parses through the client\'s own ledger parser (count +1)');
+  const qsteps = pj ? pj.gate.steps.map(x => x.cmd) : [];
+  ok(qsteps[0] === 'git pull --ff-only' && /^printf '%s\\n' '.*' >> 'ledger\/rule-ledger\.jsonl'$/s.test(qsteps[1]) && / read 'dawn-ledger'$/.test(qsteps[2]) && /^git commit -m '.*' -- 'ledger\/rule-ledger\.jsonl'$/.test(qsteps[3]) && qsteps[4] === 'git push' && pj.gate.cwd === qrepo && pj.gate.script.indexOf("cd '" + qrepo + "'") !== -1, 'gate = the repo\'s own steps: pull → append one line → read back via the client → commit that file only → push (DONE == PUSHED)');
+  ok(snap(qdir) === qsnap, 'promote wrote nothing: every file under the fixture (repo, .git, ledger, inbox, config) byte-identical');
+  c = pro(['inbox', qh.a, '--to', 'dawn-ledger']);
+  ok(c.status === 0 && cj(c).change.line === pj.change.line && JSON.stringify(cj(c).gate) === JSON.stringify(pj.gate), 'promote by the full sha256:<hex> → the identical change (deterministic: no clock)');
+  // the owner runs the append step in the repo → exactly one event lands; the client reads it back; promoting again → already-promoted
+  c = spawnSync('/bin/sh', ['-c', qsteps[1]], { cwd: qrepo, encoding: 'utf8' });
+  ok(c.status === 0 && fs.readFileSync(qledger, 'utf8') === LEDGER + pj.change.line + '\n', 'the gate\'s append step, run by the owner in the repo, adds exactly the prepared line (shell quoting holds: quote + newline + CJK)');
+  const qr = await C.read('dawn-ledger', L.localOpts(L.loadLocal({ HOME: qdir, OPENCANON_CONFIG: qcfg }), {}));
+  ok(qr.ok && qr.value.count === C.parseLedger(LEDGER).count + 1 && qr.value.latest.rule_id === 'seams-fail-loudly' && qr.value.latest.event === 'stated', 'read-back through the one client: count +1, latest = the promoted event');
+  qsnap = snap(qdir);
+  c = pro(['inbox', qh.a.slice(7, 20), '--to', 'dawn-ledger']);
+  ok(c.status === 0 && cj(c).verdict === 'already-promoted' && !('change' in cj(c)) && !('gate' in cj(c)) && snap(qdir) === qsnap, 'promote the same item again → already-promoted (read from the target file), no change, nothing written');
+  // rule ids are never reused; a CJK-only title needs --rule-id
+  c = pro(['inbox', qh.b, '--to', 'dawn-ledger']);
+  ok(c.status === 1 && /already in the ledger/.test(c.stderr) && snap(qdir) === qsnap, 'a slug equal to an existing rule_id → exit 1 (ids are never reused), nothing written');
+  c = pro(['inbox', qh.c, '--to', 'dawn-ledger']);
+  ok(c.status === 1 && /--rule-id/.test(c.stderr), 'a CJK-only title cannot be slugged → exit 1 asking for --rule-id');
+  c = pro(['inbox', qh.c, '--to', 'dawn-ledger', '--rule-id', 'all-chinese-rule', '--scope', 'all Dawn products']);
+  ok(c.status === 0 && cj(c).change.event.rule_id === 'all-chinese-rule' && cj(c).change.event.scope === 'all Dawn products' && cj(c).change.event.note.includes(QC) && snap(qdir) === qsnap, '--rule-id + --scope → used as given; still nothing written');
+  // refusals: exit 1, nothing written
+  for (const [name, args, re] of [
+    ['unknown hash', ['inbox', 'deadbeefdeadbeef', '--to', 'dawn-ledger'], /no inbox item/],
+    ['hash too short', ['inbox', 'abc', '--to', 'dawn-ledger'], /at least 8 hex/],
+    ['public target (read-only)', ['inbox', qh.a, '--to', 'journal'], /public source — read-only/],
+    ['unknown target', ['inbox', qh.a, '--to', 'nope'], /no canon target/],
+    ['an inbox as the target (no promotion format)', ['inbox', qh.a, '--to', 'inbox'], /not a promotion target/],
+    ['target outside any git repo', ['inbox', qh.a, '--to', 'loose-ledger'], /not inside a git repository/],
+    ['broken target ledger', ['inbox', qh.a, '--to', 'broken-ledger'], /cannot read "broken-ledger"/],
+    ['broken inbox', ['broken-inbox', qh.a, '--to', 'dawn-ledger'], /cannot read "broken-inbox"/],
+    ['missing inbox file', ['missing-inbox', qh.a, '--to', 'dawn-ledger'], /cannot read "missing-inbox"/],
+    ['a ledger as the inbox', ['dawn-ledger', qh.a, '--to', 'dawn-ledger'], /not an inbox/],
+    ['unknown inbox', ['nobox', qh.a, '--to', 'dawn-ledger'], /no inbox "nobox"/],
+    ['public id as the inbox', ['journal', qh.a, '--to', 'dawn-ledger'], /public source, not an inbox/],
+    ['bad --rule-id', ['inbox', qh.c, '--to', 'dawn-ledger', '--rule-id', 'Not A Slug'], /not a kebab-case slug/]
+  ]) {
+    c = pro(args);
+    ok(c.status === 1 && cj(c) && cj(c).ok === false && re.test(cj(c).error) && snap(qdir) === qsnap, 'promote refused → exit 1, nothing written — ' + name + ' (' + (cj(c) && cj(c).error) + ')');
+  }
+  c = cli(['promote', 'inbox', qh.a, '--to', 'dawn-ledger'], 'throw', { OPENCANON_CONFIG: path.join(pdir, 'broken.json') });
+  ok(c.status === 1 && /not JSON/.test(c.stderr) && snap(qdir) === qsnap, 'promote with a broken config → exit 1 + the config error, nothing written');
+  ok(pro(['inbox', qh.a]).status === 2 && pro(['inbox', '--to', 'dawn-ledger']).status === 2 && pro(['inbox', qh.a, '--to']).status === 2, 'promote usage errors (no --to, no hash, --to without a value) → exit 2');
+  // boundary: promote reads only, and no MCP surface can reach it
+  const qsrc = read('surfaces/promote.js') + read('surfaces/repo.js');
+  ok(!/writeFile|appendFile|openSync|writeSync|mkdir|rename|unlink|rmSync|rmdir|copyFile|truncate|createWriteStream|child_process|require\(['"]\.\/write/.test(qsrc), 'promote.js + repo.js call no write API, spawn nothing and never load the write surface');
+  ok(!/promote/.test(read('surfaces/local.js').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '')) && !/promote/.test(read('surfaces/mcp.js').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '')) && !/promote/.test(read('functions/mcp.js')) && !/promote/.test(read('v1/canon.js').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '')), 'only the CLI loads promote.js: neither MCP surface nor the browser client references it');
+  sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }, callP(2, 'promote', { inbox: 'inbox', hash: qh.a, to: 'dawn-ledger' })], qenv);
+  ok(!byId(1).result.tools.some(x => /promot/.test(x.name)) && byId(2).error && byId(2).error.code === -32602 && snap(qdir) === qsnap, 'local stdio MCP (with inbox + ledger configured) lists no promote tool; calling one → "Unknown tool", nothing written');
+  t = await rpc('tools/call', { name: 'promote', arguments: { inbox: 'inbox', hash: 'x', to: 'dawn-ledger' } });
+  ok(t.error && t.error.code === -32602, 'public /mcp: promote → "Unknown tool"');
+  fs.rmSync(qdir, { recursive: true, force: true });
+
   fs.rmSync(zdir, { recursive: true, force: true });
   fs.rmSync(wdir, { recursive: true, force: true });
   fs.rmSync(pdir, { recursive: true, force: true });
@@ -520,9 +608,10 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(!/CLI|MCP server,/.test(i18n.statusNot.en.split('.')[0]), 'STATUS no longer lists the CLI / MCP as not built');
   ok(/Step 5 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r5.en), 'STATUS + roadmap: step 5 (private sources, local) shipped');
   ok(/Step 6 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon capture/.test(i18n.statusBody.en) && /--apply/.test(i18n.statusBody.en) && /gated writes[^]*shipped 2026-12-07/i.test(i18n.r6.en), 'STATUS + roadmap: step 6 (gated writes, local) shipped');
-  ok(/^Step 7 shipped 2026-12-07/.test(i18n.statusBody.en) && /propose_capture/.test(i18n.statusBody.en) && /never the approval token/.test(i18n.statusBody.en) && /propose_capture[^]*shipped 2026-12-07/.test(i18n.r7.en) && /Promote/.test(i18n.r8.en) && /data-i18n="r8"/.test(html), 'STATUS + roadmap: step 7 (agent proposes, owner applies) shipped, step 8 (promote through the repo\'s gate) next');
-  ok(/^Not built yet: promoting/.test(i18n.statusNot.en) && /only propose/.test(i18n.statusNot.en), 'STATUS: agent writes no longer "not built" — an agent can only propose; promotion is next');
-  ok([4, 5, 6, 7].every(n => new RegExp('^' + n + '\\. [^\\n]*\\*\\*shipped 2026-12-07\\*\\*', 'm').test(read('BRIEF.md'))) && /^8\. Promote/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–7 shipped, step 8 (promote) next');
+  ok(/Step 7 \(2026-12-07\)/.test(i18n.statusBody.en) && /propose_capture/.test(i18n.statusBody.en) && /never the approval token/.test(i18n.statusBody.en) && /propose_capture[^]*shipped 2026-12-07/.test(i18n.r7.en), 'STATUS + roadmap: step 7 (agent proposes, owner applies) shipped');
+  ok(/^Step 8 shipped 2026-12-07/.test(i18n.statusBody.en) && /opencanon promote inbox HASH --to dawn-ledger/.test(i18n.statusBody.en) && /OpenCanon writes nothing/.test(i18n.statusBody.en) && /^第八步/.test(i18n.statusBody.zh) && /Promote[^]*shipped 2026-12-07/.test(i18n.r8.en) && /Journal/.test(i18n.r9.en) && /data-i18n="r9"/.test(html), 'STATUS + roadmap: step 8 (promote through the repo\'s own gate) shipped, step 9 (journal draft) next');
+  ok(/^Not built yet: a second promotion target/.test(i18n.statusNot.en) && /only propose/.test(i18n.statusNot.en) && /own gate/.test(i18n.statusNot.en), 'STATUS: promotion no longer "not built" — step 9 (journal) is; agents still only propose');
+  ok([4, 5, 6, 7, 8].every(n => new RegExp('^' + n + '\\. [^\\n]*\\*\\*shipped 2026-12-07\\*\\*', 'm').test(read('BRIEF.md'))) && /^9\. Second promotion target/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–8 shipped, step 9 (journal draft) next');
   ok(/<link rel="canonical" href="https:\/\/opencanon\.dawnstudio\.app\/">/.test(html) && /og:image/.test(html), 'canonical + media card intact');
 
   // --- live seam ------------------------------------------------------------
@@ -608,6 +697,9 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     // step 7: the propose-only tool lives on the local stdio server only — never on the deployed /mcp
     const lpc = await live({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'propose_capture', arguments: { target: 'inbox', text: 'x' } } });
     ok(lpc.j && lpc.j.error && lpc.j.error.code === -32602 && !lpc.j.result && lt.j && !lt.j.result.tools.some(x => x.name === 'propose_capture'), 'LIVE: /mcp has no propose_capture (not listed; a call is "Unknown tool")');
+    // step 8: promotion is CLI-only — the deployed /mcp lists no promote tool and a call is "Unknown tool"
+    const lpr = await live({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'promote', arguments: { inbox: 'inbox', hash: 'x', to: 'dawn-ledger' } } });
+    ok(lpr.j && lpr.j.error && lpr.j.error.code === -32602 && !lpr.j.result && lt.j && !lt.j.result.tools.some(x => /promot/.test(x.name)), 'LIVE: /mcp has no promote tool (not listed; a call is "Unknown tool")');
     if (lp.j) console.log('live: /mcp get_product opencanon = ' + (lps && lps.product ? lps.product.status : lps && lps.error));
 
     // --- LIVE CLI seam: the binary reads the real source; exit 0 only when it did ---
