@@ -3,7 +3,7 @@
 A canon brain anyone can run. Live: https://opencanon.dawnstudio.app/
 Founding brief (goal, name decision, first-slice spec, roadmap): [BRIEF.md](BRIEF.md)
 
-Status: step 5 live — on the owner's machine the CLI and a local stdio MCP server (`opencanon mcp`) also read a private source (the Dawn rule ledger, offline, from a local file) through the same client; the public page and `/mcp` cannot reach it. Step 4: the same read client now has a CLI (`npx github:hectorchanht/opencanon`) and a remote read-only MCP server (`https://opencanon.dawnstudio.app/mcp`). Step 3 made the client one versioned package any Dawn site imports (OpenVehicle is the first sibling reading through it); it reads two public Dawn sources, and the page's own status comes from the product registry, not hard-coded text.
+Status: step 6 live — the first write, gated and local only: `opencanon capture <inbox> "text"` proposes (dry run, nothing written), `--apply <token>` writes one deduped line into the owner's inbox; the public page and `/mcp` have no write path. Step 5 — on the owner's machine the CLI and a local stdio MCP server (`opencanon mcp`) also read a private source (the Dawn rule ledger, offline, from a local file) through the same client; the public page and `/mcp` cannot reach it. Step 4: the same read client now has a CLI (`npx github:hectorchanht/opencanon`) and a remote read-only MCP server (`https://opencanon.dawnstudio.app/mcp`). Step 3 made the client one versioned package any Dawn site imports (OpenVehicle is the first sibling reading through it); it reads two public Dawn sources, and the page's own status comes from the product registry, not hard-coded text.
 
 ## CLI
 ```sh
@@ -19,7 +19,19 @@ Register them in `~/.config/opencanon/sources.json` on your own machine (never i
 ```json
 { "sources": { "dawn-ledger": { "path": "~/repos/dawn-ai/ledger/rule-ledger.jsonl", "format": "ledger", "owner": "hectorchanht/dawn-ai" } } }
 ```
-Formats: `journal`, `registry`, `ledger` (JSONL events with `ts`, `rule_id`, `event` → counts + latest event ids; notes are never returned). Then `opencanon read dawn-ledger` (result carries `private: true`) and `opencanon sources` list it. Missing file, unreadable file, changed format or a broken config → exit 1 with the error. A local MCP server on stdio serves public + private sources: `claude mcp add opencanon-local -- node <path-to>/opencanon/bin/opencanon.js mcp`. The public `/mcp` never loads this config — a private id there is "unknown source" (CI checks it live).
+Formats: `journal`, `registry`, `ledger` (JSONL events with `ts`, `rule_id`, `event` → counts + latest event ids; notes are never returned), `inbox` (step 6 captures → count, hashes, tags, latest ids; text never returned). Then `opencanon read dawn-ledger` (result carries `private: true`) and `opencanon sources` list it. Missing file, unreadable file, changed format or a broken config → exit 1 with the error. A local MCP server on stdio serves public + private sources: `claude mcp add opencanon-local -- node <path-to>/opencanon/bin/opencanon.js mcp`. The public `/mcp` never loads this config — a private id there is "unknown source" (CI checks it live).
+
+## Capture (local only, gated)
+Mark one private source as a capture target — format `inbox`, `"capture": true`, outside any git repo:
+```json
+{ "sources": { "inbox": { "path": "~/.local/share/opencanon/inbox.jsonl", "format": "inbox", "capture": true } } }
+```
+```sh
+opencanon capture inbox "Read the WAL paper #storage https://example.org/wal"   # dry run: proposal + approval token, writes nothing
+opencanon capture inbox --apply <token> "Read the WAL paper #storage https://example.org/wal"   # appends one line
+echo "a note" | opencanon capture inbox -                                       # raw item from stdin
+```
+capture → distill → enrich (title, #tags, links, dedupe hash — all shown) → dedupe against the inbox (same words = same capture: `verdict: "duplicate"`, nothing written) → gate (the token covers that exact entry and the inbox as it was; anything else is refused). Exit 0 = proposal shown, written, or already held · 1 = refused or failed, nothing written · 2 = usage. `opencanon read inbox` returns counts and ids, never the text. No MCP server has a write tool (step 7 adds a propose-only one locally).
 
 ## MCP (remote, read-only)
 `https://opencanon.dawnstudio.app/mcp` — Streamable HTTP, stateless, JSON responses (POST only, no SSE). Tools:
@@ -37,7 +49,7 @@ A failed read or an unknown slug is `isError: true` with the error — never a g
   else console.log('unreachable:', r.error);               // show the failure, no stale value
 </script>
 ```
-Node / bundlers: `npm i github:hectorchanht/opencanon#v1.1.0` → `require('opencanon')` or `import { read } from 'opencanon'`.
+Node / bundlers: `npm i github:hectorchanht/opencanon#v1.2.0` → `require('opencanon')` or `import { read } from 'opencanon'`.
 
 Why this distribution: the client has no dependencies and no build, so the cheapest single source is the URL this site already serves (Cloudflare Pages, CORS-open, deployed on every push); a git-tag install covers Node without a registry account. `/v1/` only gets contract-compatible changes; a break ships as `/v2/` beside it. Consumers are listed in `test.js` (`CONSUMERS`); the live run fails if one stops importing the shared URL.
 

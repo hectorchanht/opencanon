@@ -7,15 +7,18 @@
  *   npx github:hectorchanht/opencanon product opencanon
  *   opencanon read <private-id>   (step 5: a private source on this machine, from ~/.config/opencanon/sources.json)
  *   opencanon mcp                 (step 5: local stdio MCP server — public + private sources)
+ *   opencanon capture <target> <text|-> [--apply <token>]   (step 6: the one gated write, local only)
  *
  * Prints the result as JSON on stdout. Same contract as the client: never a stale or
  * invented value. Exit codes: 0 = read ok; 1 = read failed or no such product (the
- * failure is printed, and repeated on stderr); 2 = usage error.
+ * failure is printed, and repeated on stderr); 2 = usage error. `capture`: 0 = proposal shown, entry
+ * written, or already held (duplicate); 1 = refused or failed (nothing written).
  */
 'use strict';
 const C = require('../v1/canon.js');
 const { getProduct } = require('../surfaces/mcp.js'); // the same product answer the MCP tool gives
 const L = require('../surfaces/local.js'); // the owner's private sources (local config, never public)
+const W = require('../surfaces/write.js'); // step 6: the one gated write (local inbox only)
 
 function usage(local) {
   const priv = Object.keys(local.sources);
@@ -27,13 +30,21 @@ function usage(local) {
     '  opencanon product <slug>          one registry product: { ok, slug, url, fetchedAt, product, statusMeaning }',
     '  opencanon sources                 list the sources (public, and this machine\'s private ones)',
     '  opencanon mcp                     local MCP server on stdio (public + private sources, read-only)',
+    '  opencanon capture <target> <text|->              propose a capture into a local inbox (dry run, writes nothing)',
+    '  opencanon capture <target> --apply <token> <text|->   write it — only with the token the proposal printed',
     '  opencanon --version | --help',
     '',
-    'exit: 0 ok · 1 read failed / no such product / broken private config (never a stale or invented value) · 2 usage error',
+    'exit: 0 ok · 1 read failed / no such product / broken private config / capture refused (never a stale or invented value; nothing written) · 2 usage error',
     'env:  OPENCANON_TIMEOUT_MS (default 8000) · OPENCANON_CONFIG (private source list; default ' + L.configPath() + ')'
   ].join('\n');
 }
 
+function readStdin() {
+  return new Promise((resolve, reject) => {
+    let b = ''; process.stdin.setEncoding('utf8');
+    process.stdin.on('data', d => { b += d; }).on('end', () => resolve(b)).on('error', reject);
+  });
+}
 const out = obj => process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
 function answer(r) {
   out(r);
@@ -52,7 +63,7 @@ async function main(argv) {
   if (cmd === '--help' || cmd === '-h' || cmd === 'help') { process.stdout.write(USAGE + '\n'); return 0; }
   if (cmd === 'sources' && !arg) {
     out(Object.keys(C.SOURCES).map(id => ({ id, url: C.SOURCES[id].url, owner: C.SOURCES[id].owner }))
-      .concat(Object.keys(local.sources).map(id => ({ id, url: local.sources[id].url, owner: local.sources[id].owner, format: local.sources[id].format, private: true }))));
+      .concat(Object.keys(local.sources).map(id => ({ id, url: local.sources[id].url, owner: local.sources[id].owner, format: local.sources[id].format, private: true, capture: local.sources[id].capture }))));
     if (local.error) { process.stderr.write('opencanon: ' + local.error + '\n'); return 1; }
     return 0;
   }
@@ -70,6 +81,19 @@ async function main(argv) {
     return answer(await C.read(arg, opts));
   }
   if (cmd === 'product' && arg && !extra) return answer(await getProduct(arg, opts));
+  if (cmd === 'capture') {
+    const rest = argv.slice(1), target = rest.shift();
+    let apply;
+    const ai = rest.indexOf('--apply');
+    if (ai !== -1) {
+      apply = rest[ai + 1];
+      if (!apply || apply.indexOf('--') === 0) { process.stderr.write('opencanon: --apply needs the token the proposal printed\n\n' + USAGE + '\n'); return 2; }
+      rest.splice(ai, 2);
+    }
+    if (!target || !rest.length) { process.stderr.write(USAGE + '\n'); return 2; }
+    const raw = rest.length === 1 && rest[0] === '-' ? await readStdin() : rest.join(' ');
+    return answer(await W.capture(target, raw, { local, opts, apply }));
+  }
   process.stderr.write(USAGE + '\n');
   return 2;
 }

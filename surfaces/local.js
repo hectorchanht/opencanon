@@ -7,6 +7,8 @@
  * Where the private source list lives: one JSON file on the owner's machine, outside any repo —
  *   $OPENCANON_CONFIG, else $XDG_CONFIG_HOME/opencanon/sources.json, else ~/.config/opencanon/sources.json
  *   { "sources": { "<id>": { "path": "~/repos/dawn-ai/ledger/rule-ledger.jsonl", "format": "ledger", "owner": "…" } } }
+ * Step 6: a source with "format": "inbox", "capture": true is also the target of the gated write
+ * (surfaces/write.js, CLI `opencanon capture`). Every other source stays read-only.
  * Why a file, not env vars: a source is structured (id, path, format, owner) and persists across shells
  * and MCP launches; one env var only says WHERE the file is (tests, a second profile).
  *
@@ -51,8 +53,10 @@ function loadLocal(env) {
     if (Object.prototype.hasOwnProperty.call(C.SOURCES, id)) return errs.push('"' + id + '": collides with a public source id');
     if (!s || typeof s.path !== 'string' || !s.path) return errs.push('"' + id + '": no path');
     if (!Object.prototype.hasOwnProperty.call(C.PARSERS, s.format)) return errs.push('"' + id + '": unknown format "' + s.format + '" (one of: ' + Object.keys(C.PARSERS).join(', ') + ')');
+    if (s.capture !== undefined && typeof s.capture !== 'boolean') return errs.push('"' + id + '": "capture" must be true or false');
+    if (s.capture && s.format !== 'inbox') return errs.push('"' + id + '": only an "inbox" can be a capture target (format "' + s.format + '" is read-only)');
     var p = path.resolve(path.dirname(cfg), expand(s.path, env));
-    out.sources[id] = { id: id, kind: 'file', path: p, url: 'file://' + p, format: s.format, owner: typeof s.owner === 'string' ? s.owner : null };
+    out.sources[id] = { id: id, kind: 'file', path: p, url: 'file://' + p, format: s.format, owner: typeof s.owner === 'string' ? s.owner : null, capture: s.capture === true };
   });
   if (errs.length) { out.sources = {}; out.error = 'config ' + cfg + ': ' + errs.join('; '); }
   return out;

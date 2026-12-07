@@ -14,7 +14,7 @@ const PUBLIC = 'https://opencanon.dawnstudio.app';
 // Sibling surfaces that read through the shared client. Each must import the published URL,
 // never carry its own copy — the live run fails if one stops doing so.
 const CONSUMERS = [{ name: 'OpenVehicle', page: 'https://openvehicle.dawnstudio.app/', uses: PUBLIC + '/v1/canon.mjs' }];
-const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'product', 'read'];
+const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'parseInbox', 'product', 'read'];
 // Step 5 fixture: a fake event ledger (shape of a private JSONL ledger; no real private content in this repo).
 const LEDGER = '{"ts":"2026-11-19T16:00:00-07:00","rule_id":"r-one","event":"stated","note":"fixture"}\n\n' +
   '{"ts":"2026-11-21T09:00:00+08:00","rule_id":"r-two","event":"verified","note":"fixture"}\n{"ts":"2026-11-20T00:00:00Z","rule_id":"r-one","event":"verified"}\n';
@@ -218,7 +218,7 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     let t = false; try { C.parseLedger(body); } catch (e) { t = /^ledger:/.test(e.message); }
     ok(t, 'ledger parser throws on format change — ' + name);
   }
-  ok(Object.keys(C.PARSERS).sort().join() === 'journal,ledger,registry' && C.PARSERS.journal === C.parseJournal, 'PARSERS names every format the client parses');
+  ok(Object.keys(C.PARSERS).sort().join() === 'inbox,journal,ledger,registry' && C.PARSERS.journal === C.parseJournal, 'PARSERS names every format the client parses');
   ok(Object.values(C.SOURCES).every(s => s.kind !== 'file' && /^https:\/\//.test(s.url)), 'public SOURCES hold no private (file) source');
   // read() of a file source: offline, never rejects, never invents
   const pdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-private-'));
@@ -314,6 +314,122 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(!NOFS.test(read('surfaces/mcp.js')) && !NOFS.test(read('functions/mcp.js')) && !NOFS.test(read('v1/canon.js')), 'the public /mcp path and the client never load fs or the local config (boundary)');
   ok(/require\('\.\.\/surfaces\/local\.js'\)/.test(read('bin/opencanon.js')) && !/function parse|JSON\.parse\(text\)/.test(read('surfaces/local.js')), 'only the local CLI loads private sources; local.js holds no parser');
   ok(!fs.readdirSync(__dirname).some(f => /^sources\.json$/.test(f)), 'no private source list committed in the repo');
+  // --- step 6: the one gated write (capture → distill → enrich → dedupe → gate), local only ---------
+  // inbox parser (one client, one parser per format)
+  const H1 = 'sha256:' + 'a'.repeat(64), H2 = 'sha256:' + 'b'.repeat(64);
+  const INBOX = JSON.stringify({ at: '2026-12-07T09:00:00Z', hash: H1, text: 'fixture one', tags: ['x'] }) + '\n\n' +
+    JSON.stringify({ at: '2026-12-06T09:00:00Z', hash: H2, text: 'fixture two', tags: ['x', 'y'] }) + '\n';
+  const iv = C.parseInbox(INBOX);
+  ok(iv.count === 2 && iv.hashes.join() === H1 + ',' + H2 && iv.tags.x === 2 && iv.latest.hash === H1, 'inbox parser: count, hashes, tags, latest = max at (not last line)');
+  ok(!JSON.stringify(iv).includes('fixture'), 'inbox parser returns no captured text (it stays in the file)');
+  ok(C.parseInbox('').count === 0 && C.parseInbox('\n\n').latest === null, 'inbox parser: an empty inbox is valid (count 0), not a format change');
+  for (const [name, body] of Object.entries({
+    'not JSON': INBOX + '<html>', 'no hash': JSON.stringify({ at: '2026-12-07', text: 'a' }), 'bad hash': JSON.stringify({ at: '2026-12-07', hash: 'md5:1', text: 'a' }),
+    'bad at': JSON.stringify({ at: 'soon', hash: H1, text: 'a' }), 'no text': JSON.stringify({ at: '2026-12-07', hash: H1 }),
+    'repeated hash (dedupe broken)': INBOX + JSON.stringify({ at: '2026-12-08T00:00:00Z', hash: H1, text: 'again' })
+  })) {
+    let t6 = false; try { C.parseInbox(body); } catch (e) { t6 = /^inbox:/.test(e.message); }
+    ok(t6, 'inbox parser throws on format change — ' + name);
+  }
+
+  // distill + enrich + dedupe key: deterministic, visible, case/space-blind for dedupe
+  const W = require('./surfaces/write.js');
+  ok(W.distill('  a  \r\n\r\n\r\n\r\nb\t \n') === 'a\n\nb', 'distill: CRLF → LF, trailing spaces cut, blank runs collapsed, trimmed');
+  for (const [name, raw] of Object.entries({ 'empty': '  \n\t', 'not text': undefined, 'too long': 'x'.repeat(W.MAX_CHARS + 1) })) {
+    let t6 = false; try { W.distill(raw); } catch (e) { t6 = true; }
+    ok(t6, 'distill refuses — ' + name);
+  }
+  ok(W.dedupeKey('Hello  World') === W.dedupeKey('hello world') && W.dedupeKey('hello world') !== W.dedupeKey('world hello'), 'dedupe key: same words in order = same capture, case/spacing ignored');
+  const en = W.enrich('Read #Canon later https://a.example/x #canon and #墨\nsecond line');
+  ok(en.title === 'Read #Canon later https://a.example/x #canon and #墨' && en.tags.join() === 'canon,墨' && en.urls.join() === 'https://a.example/x' && en.via === 'opencanon-cli' && /^sha256:[0-9a-f]{64}$/.test(en.hash), 'enrich: title = first line, tags (deduped, lower-case, CJK), urls, hash, via');
+  ok(W.enrich('y'.repeat(200)).title.length === 80, 'enrich: a long first line is cut to 80 chars');
+
+  // the capture target in the local config
+  const wdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-write-'));
+  const wcfg = path.join(wdir, 'sources.json'), inbox = path.join(wdir, 'box', 'inbox.jsonl');
+  fs.mkdirSync(path.join(wdir, 'repo', '.git'), { recursive: true });
+  fs.writeFileSync(path.join(wdir, 'ledger.jsonl'), LEDGER);
+  fs.writeFileSync(wcfg, JSON.stringify({ sources: {
+    inbox: { path: 'box/inbox.jsonl', format: 'inbox', capture: true, owner: 'fixture' },
+    'ro-inbox': { path: 'box/inbox.jsonl', format: 'inbox' },
+    'dawn-ledger': { path: 'ledger.jsonl', format: 'ledger' },
+    'in-repo': { path: 'repo/inbox.jsonl', format: 'inbox', capture: true } } }));
+  ok(L.loadLocal({ HOME: wdir, OPENCANON_CONFIG: wcfg }).sources.inbox.capture === true && L.loadLocal({ HOME: wdir, OPENCANON_CONFIG: wcfg }).sources['dawn-ledger'].capture === false, 'config: "capture": true marks the target; every other source is read-only');
+  for (const [name, body] of Object.entries({
+    'capture on a ledger': JSON.stringify({ sources: { a: { path: 'x', format: 'ledger', capture: true } } }),
+    'capture not a boolean': JSON.stringify({ sources: { a: { path: 'x', format: 'inbox', capture: 'yes' } } })
+  })) {
+    const f = path.join(wdir, 'bad.json'); fs.writeFileSync(f, body);
+    const r = L.loadLocal({ HOME: wdir, OPENCANON_CONFIG: f });
+    ok(r.error && Object.keys(r.sources).length === 0, 'broken capture config is an error — ' + name);
+  }
+
+  // end to end through the REAL binary, offline (fetch stubbed to throw)
+  const wenv = { OPENCANON_CONFIG: wcfg };
+  const cap = (args, input) => input === undefined ? cli(['capture'].concat(args), 'throw', wenv)
+    : spawnSync(process.execPath, ['--require', stub, path.join(__dirname, 'bin/opencanon.js'), 'capture'].concat(args),
+      { input, encoding: 'utf8', timeout: 20000, env: Object.assign({}, process.env, { OC_STUB: 'throw', OPENCANON_TIMEOUT_MS: '300' }, wenv) });
+  const lines = () => fs.existsSync(inbox) ? fs.readFileSync(inbox, 'utf8').split('\n').filter(Boolean) : [];
+  const TXT = 'Gate first, then write #opencanon https://opencanon.dawnstudio.app/';
+  c = cap(['inbox', TXT]);
+  const prop = cj(c);
+  ok(c.status === 0 && prop.ok && prop.verdict === 'new' && prop.applied === false && /^[0-9a-f]{16}$/.test(prop.approve) && /^\+ /.test(prop.diff) && prop.entry.tags.join() === 'opencanon', 'capture (dry run) → exit 0 + the proposal: enriched entry, diff, approval token');
+  ok(!fs.existsSync(inbox), 'dry run writes nothing (the inbox does not even exist yet)');
+  c = cap(['inbox', '--apply', 'deadbeefdeadbeef', TXT]);
+  ok(c.status === 1 && cj(c).ok === false && /gate: approval/.test(c.stderr) && !fs.existsSync(inbox), 'gate refuses a wrong approval → exit 1, nothing written');
+  c = cap(['inbox', '--apply', prop.approve, TXT + ' (edited)']);
+  ok(c.status === 1 && !fs.existsSync(inbox), 'gate refuses an approval for different text → exit 1, nothing written');
+  ok(cap(['inbox', '--apply']).status === 2 && cap(['inbox', '--apply', prop.approve]).status === 2 && cap(['inbox']).status === 2, 'capture usage errors (no token / no text) → exit 2');
+  c = cap(['inbox', '--apply', prop.approve, TXT]);
+  ok(c.status === 0 && cj(c).applied === true && lines().length === 1 && JSON.parse(lines()[0]).hash === prop.entry.hash && !isNaN(Date.parse(JSON.parse(lines()[0]).at)), 'capture --apply <token> → exit 0, one line appended, stamped');
+  ok((fs.statSync(inbox).mode & 0o077) === 0, 'the inbox is created owner-only (0600)');
+  const once = md5(fs.readFileSync(inbox));
+  c = cap(['inbox', '--apply', prop.approve, TXT]);
+  ok(c.status === 0 && cj(c).verdict === 'duplicate' && cj(c).applied === false && md5(fs.readFileSync(inbox)) === once, 'same capture applied twice = one entry (duplicate, file unchanged)');
+  c = cap(['inbox', '  GATE first,   then write #opencanon https://opencanon.dawnstudio.app/ ']);
+  ok(c.status === 0 && cj(c).verdict === 'duplicate' && !('approve' in cj(c)), 'case/spacing variant of a held capture → duplicate, no token offered');
+  c = cap(['inbox', '-'], 'piped #note\r\n');
+  const p2 = cj(c);
+  ok(c.status === 0 && p2.verdict === 'new' && p2.entry.text === 'piped #note', 'capture - reads the raw item from stdin');
+  const p3 = cj(cap(['inbox', 'a third item']));
+  ok(cap(['inbox', '--apply', p2.approve, '-'], 'piped #note\r\n').status === 0 && lines().length === 2, 'stdin capture applies with its token');
+  c = cap(['inbox', '--apply', p3.approve, 'a third item']);
+  ok(c.status === 1 && /changed since/.test(c.stderr) && lines().length === 2, 'a token is stale once the inbox changed underneath it → exit 1, nothing written');
+  c = cli(['read', 'inbox'], 'throw', wenv);
+  ok(c.status === 0 && cj(c).value.count === 2 && cj(c).value.tags.note === 1 && !c.stdout.includes('Gate first'), 'read <inbox> → counts + ids through the one client, never the captured text');
+  // every refusal exits 1 and writes nothing
+  const before = md5(fs.readFileSync(inbox));
+  for (const [name, args, re] of [
+    ['public source', ['journal', 'x'], /public source/],
+    ['read-only private source (a canon ledger)', ['dawn-ledger', 'x'], /read-only/],
+    ['inbox without "capture": true', ['ro-inbox', 'x'], /read-only/],
+    ['unknown target', ['nope', 'x'], /no capture target/],
+    ['target inside a git repository', ['in-repo', 'x'], /inside the git repository/],
+    ['empty capture', ['inbox', '   '], /nothing to capture/],
+    ['too long', ['inbox', 'z'.repeat(W.MAX_CHARS + 1)], /too long/]
+  ]) {
+    c = cap(args);
+    ok(c.status === 1 && cj(c) && cj(c).ok === false && re.test(c.stderr), 'capture refused → exit 1 — ' + name + ' (' + c.stderr.trim() + ')');
+  }
+  ok(!fs.existsSync(path.join(wdir, 'repo', 'inbox.jsonl')) && md5(fs.readFileSync(inbox)) === before && md5(fs.readFileSync(path.join(wdir, 'ledger.jsonl'))) === md5(LEDGER), 'no refusal wrote anything (inbox, ledger, repo untouched)');
+  fs.appendFileSync(inbox, '<html>moved</html>\n');
+  c = cap(['inbox', 'after the break']);
+  ok(c.status === 1 && /cannot read the inbox/.test(c.stderr), 'broken inbox → exit 1 (never treated as empty)');
+  c = cli(['capture', 'inbox', 'x'], 'throw', { OPENCANON_CONFIG: path.join(pdir, 'broken.json') });
+  ok(c.status === 1 && /not JSON/.test(c.stderr), 'capture with a broken config → exit 1 + the config error');
+
+  // the boundary: only the CLI loads the write surface; no MCP server has a write tool
+  ok(/require\('\.\.\/v1\/canon\.js'\)/.test(read('surfaces/write.js')) && !/function parse|JSON\.parse\(/.test(read('surfaces/write.js')), 'write surface dedupes through v1/canon.js, holds no parser');
+  const code = f => read(f).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, ''); // comments may name write.js; code may not load it
+  ok(/require\('\.\.\/surfaces\/write\.js'\)/.test(read('bin/opencanon.js')) && !/write\.js/.test(['surfaces/mcp.js', 'surfaces/local.js', 'functions/mcp.js', 'v1/canon.js'].map(code).join('\n')), 'only the CLI loads surfaces/write.js (no MCP surface, not the client)');
+  ok(!/writeFile|appendFile|openSync|require\(/.test(code('v1/canon.js')), 'the client v1/canon.js never writes');
+  sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }, callP(2, 'capture', { target: 'inbox', text: 'x' }), callP(3, 'read_source', { id: 'inbox' })], wenv);
+  ok(JSON.stringify(byId(1).result.tools.map(x => x.name)) === '["read_source","get_product"]' && byId(1).result.tools.every(x => x.annotations.readOnlyHint && !x.annotations.destructiveHint), 'local stdio MCP: still read-only tools only, even with a capture target configured');
+  ok(byId(2).error && byId(2).error.code === -32602 && lines().length === 3, 'local stdio MCP: a write call is "Unknown tool" and writes nothing');
+  ok(byId(3).result.isError === true, 'local stdio MCP read_source <broken inbox> → isError (never a partial value)');
+  t = await rpc('tools/call', { name: 'capture', arguments: { target: 'inbox', text: 'x' } });
+  ok(t.error && t.error.code === -32602, 'public /mcp: a write call is "Unknown tool"');
+  fs.rmSync(wdir, { recursive: true, force: true });
   fs.rmSync(pdir, { recursive: true, force: true });
   fs.rmSync(sdir, { recursive: true, force: true });
 
@@ -341,9 +457,10 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(!/nothing is built or runnable yet/i.test(html), 'STATUS no longer claims nothing is built');
   ok(/npx github:hectorchanht\/opencanon/.test(i18n.statusBody.en) && /opencanon\.dawnstudio\.app\/mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r4.en), 'STATUS + roadmap name the CLI and the /mcp endpoint (step 4 shipped)');
   ok(!/CLI|MCP server,/.test(i18n.statusNot.en.split('.')[0]), 'STATUS no longer lists the CLI / MCP as not built');
-  ok(/Step 5 shipped 2026-12-07/.test(i18n.statusBody.en) && /opencanon mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r5.en) && /gated writes/i.test(i18n.r6.en), 'STATUS + roadmap: step 5 (private sources, local) shipped, step 6 gated writes next');
-  ok(!/private sources/i.test(i18n.statusNot.en.split('.')[0]) && /writes/.test(i18n.statusNot.en), 'STATUS no longer lists private sources as not built; writes still not built');
-  ok(/^4\. CLI and MCP[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^5\. Private sources[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^6\. Gated writes/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4 + 5 shipped, step 6 (gated writes) next');
+  ok(/Step 5 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r5.en), 'STATUS + roadmap: step 5 (private sources, local) shipped');
+  ok(/^Step 6 shipped 2026-12-07/.test(i18n.statusBody.en) && /opencanon capture/.test(i18n.statusBody.en) && /--apply/.test(i18n.statusBody.en) && /gated writes[^]*shipped 2026-12-07/i.test(i18n.r6.en) && /propose-only/.test(i18n.r7.en) && /data-i18n="r7"/.test(html), 'STATUS + roadmap: step 6 (gated writes, local) shipped, step 7 (agent proposes, owner applies) next');
+  ok(!/^Not built yet: writes \(/.test(i18n.statusNot.en) && /agent/.test(i18n.statusNot.en), 'STATUS no longer lists writes as not built; agent writes still not built');
+  ok(/^4\. CLI and MCP[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^5\. Private sources[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^6\. Gated writes[^\n]*\*\*shipped 2026-12-07\*\*/m.test(read('BRIEF.md')) && /^7\. /m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–6 shipped, step 7 next');
   ok(/<link rel="canonical" href="https:\/\/opencanon\.dawnstudio\.app\/">/.test(html) && /og:image/.test(html), 'canonical + media card intact');
 
   // --- live seam ------------------------------------------------------------
@@ -422,6 +539,10 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
     ok(lt.j && JSON.stringify(lt.j.result.tools[0].inputSchema.properties.id.enum) === JSON.stringify(Object.keys(C.SOURCES)) && !/dawn-ledger|private source/.test(JSON.stringify(lt.j.result)), 'LIVE: /mcp tools/list names only the public sources (no private id)');
     const lpv = await live({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'read_source', arguments: { id: 'dawn-ledger' } } });
     ok(lpv.j && lpv.j.result.isError === true && /unknown source/.test(lpv.j.result.structuredContent.error) && !('value' in lpv.j.result.structuredContent), 'LIVE: /mcp read_source <private id> → isError "unknown source" (private sources never reachable publicly)');
+    // step 6: the deployed /mcp has no write tool — every tool read-only, a write call is "Unknown tool"
+    ok(lt.j && lt.j.result.tools.every(x => x.annotations && x.annotations.readOnlyHint === true && x.annotations.destructiveHint === false), 'LIVE: /mcp tools are all read-only (no write tool)');
+    const lw = await live({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'capture', arguments: { target: 'inbox', text: 'x' } } });
+    ok(lw.j && lw.j.error && lw.j.error.code === -32602 && !lw.j.result, 'LIVE: /mcp tools/call capture → "Unknown tool" (writes never reachable publicly)');
     if (lp.j) console.log('live: /mcp get_product opencanon = ' + (lps && lps.product ? lps.product.status : lps && lps.error));
 
     // --- LIVE CLI seam: the binary reads the real source; exit 0 only when it did ---

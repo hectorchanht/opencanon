@@ -1,6 +1,6 @@
 {
   "name": "opencanon",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "OpenCanon read client: one read-only client for the public Dawn canon (journal + product registry). Never rejects, never invents.",
   "private": true,
   "main": "v1/canon.js",

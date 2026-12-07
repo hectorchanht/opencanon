@@ -19,7 +19,7 @@
  * ONE client for every Dawn site (step 3), served at a stable, versioned URL:
  *   classic script  https://opencanon.dawnstudio.app/v1/canon.js   -> globalThis.OpenCanon
  *   ES module       https://opencanon.dawnstudio.app/v1/canon.mjs  -> import { read, product } ...
- *   Node / bundlers npm i github:hectorchanht/opencanon#v1.1.0    -> require('opencanon') / import
+ *   Node / bundlers npm i github:hectorchanht/opencanon#v1.2.0    -> require('opencanon') / import
  * /v1/ only ever gets contract-compatible changes (same never-reject / never-invent
  * contract, same names); a breaking change ships as /v2/ beside it. Do not copy this
  * file into another site — import it, so every site reads through one client.
@@ -30,6 +30,9 @@
  * opts.readFile(path) → Promise<string>. It is parsed by the same PARSERS, under the same
  * never-reject / never-invent contract, with no network. Without opts.readFile (a browser,
  * the public /mcp) a private source cannot be read at all.
+ *
+ * Writes (step 6): this client never writes. The one write path (a gated capture into the owner's
+ * local inbox) lives in surfaces/write.js, Node-only; it reads and dedupes through read() + parseInbox here.
  *
  * Plain script, no build, no dependencies. Sets globalThis.OpenCanon everywhere
  * (canon.mjs re-exports it) and module.exports under CommonJS.
@@ -122,9 +125,33 @@
     return { count: n, rules: Object.keys(rules).length, events: events, latest: latest };
   }
 
+  // An OpenCanon capture inbox (step 6): JSONL, one captured item per line, append-only, written only by
+  // the owner's local CLI (surfaces/write.js). Each line: { at, hash:"sha256:<hex>", text, title, tags[], urls[], via }.
+  // → { count, hashes:[...], tags:{tag:n}, latest:{at,hash} }. An empty or blank file is a valid empty inbox.
+  // Like the ledger, only ids and counts come back — the captured text stays in the file.
+  // Strict: a non-JSON line, a missing field or a repeated hash (dedupe broken) is a format change — throw.
+  function parseInbox(text) {
+    if (typeof text !== 'string') throw new Error('inbox: not text');
+    var lines = text.split(/\r?\n/), hashes = [], seen = {}, tags = {}, latest = null, latestT = -Infinity;
+    for (var i = 0; i < lines.length; i++) {
+      if (!lines[i].trim()) continue;
+      var e;
+      try { e = JSON.parse(lines[i]); } catch (x) { throw new Error('inbox: line ' + (i + 1) + ' is not JSON — source format changed?'); }
+      if (!e || typeof e.at !== 'string' || isNaN(Date.parse(e.at))) throw new Error('inbox: line ' + (i + 1) + ' has no readable at — source format changed?');
+      if (typeof e.hash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(e.hash)) throw new Error('inbox: line ' + (i + 1) + ' has no sha256 hash — source format changed?');
+      if (typeof e.text !== 'string' || !e.text) throw new Error('inbox: line ' + (i + 1) + ' has no text — source format changed?');
+      if (seen[e.hash]) throw new Error('inbox: line ' + (i + 1) + ' repeats ' + e.hash + ' — dedupe broken (append-only inbox holds each capture once)');
+      seen[e.hash] = 1; hashes.push(e.hash);
+      (Array.isArray(e.tags) ? e.tags : []).forEach(function (t) { if (typeof t === 'string') tags[t] = (tags[t] || 0) + 1; });
+      var t = Date.parse(e.at);
+      if (t >= latestT) { latestT = t; latest = { at: e.at, hash: e.hash }; }
+    }
+    return { count: hashes.length, hashes: hashes, tags: tags, latest: latest };
+  }
+
   // The formats a source can declare. Public sources name their parser directly; a private
   // source names a format, so the parsing always happens here, in the one client.
-  var PARSERS = { journal: parseJournal, registry: parseRegistry, ledger: parseLedger };
+  var PARSERS = { journal: parseJournal, registry: parseRegistry, ledger: parseLedger, inbox: parseInbox };
   var has = function (o, k) { return !!o && Object.prototype.hasOwnProperty.call(o, k); };
 
   // read(id) → Promise<{ ok:true, source, url, fetchedAt, value } | { ok:false, source, url, error }>
@@ -171,7 +198,7 @@
       .then(function (r) { clearTimeout(timer); return r; });
   }
 
-  var api = { version: '1.1.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, product: product, read: read };
+  var api = { version: '1.2.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, product: product, read: read };
   if (root) root.OpenCanon = api;
   if (typeof module !== 'undefined' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : typeof self !== 'undefined' ? self : this);

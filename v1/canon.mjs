@@ -11,6 +11,7 @@ export const SOURCES = C.SOURCES;
 export const parseJournal = C.parseJournal;
 export const parseRegistry = C.parseRegistry;
 export const parseLedger = C.parseLedger;
+export const parseInbox = C.parseInbox;
 export const PARSERS = C.PARSERS;
 export const product = C.product;
 export const read = C.read;
