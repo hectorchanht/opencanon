@@ -14,7 +14,7 @@ const PUBLIC = 'https://opencanon.dawnstudio.app';
 // Sibling surfaces that read through the shared client. Each must import the published URL,
 // never carry its own copy — the live run fails if one stops doing so.
 const CONSUMERS = [{ name: 'OpenVehicle', page: 'https://openvehicle.dawnstudio.app/', uses: PUBLIC + '/v1/canon.mjs' }];
-const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'parseInbox', 'parseJournalCards', 'parseFeed', 'inboxEntry', 'ledgerIndex', 'journalIndex', 'product', 'read'];
+const EXPORTS = ['version', 'SOURCES', 'PARSERS', 'parseJournal', 'parseRegistry', 'parseLedger', 'parseInbox', 'parseJournalCards', 'parseFeed', 'inboxEntry', 'inboxItems', 'ledgerIndex', 'journalIndex', 'product', 'read'];
 // Step 5 fixture: a fake event ledger (shape of a private JSONL ledger; no real private content in this repo).
 const LEDGER = '{"ts":"2026-11-19T16:00:00-07:00","rule_id":"r-one","event":"stated","note":"fixture"}\n\n' +
   '{"ts":"2026-11-21T09:00:00+08:00","rule_id":"r-two","event":"verified","note":"fixture"}\n{"ts":"2026-11-20T00:00:00Z","rule_id":"r-one","event":"verified"}\n';
@@ -713,7 +713,7 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(c.status === 1 && /cannot read "dawn-journal": journal-cards: no ENTRIES/.test(cj(c).error) && jsnap() === js0, 'broken journal (no ENTRIES) → exit 1, never treated as empty, nothing written');
   fs.writeFileSync(jbox, '{oops\n'); js0 = jsnap();
   c = jcli(['inbox', jh.a, '--to', 'dawn-journal'].concat(JFLAGS));
-  ok(c.status === 1 && /cannot read "inbox"/.test(cj(c).error) && jsnap() === js0, 'broken inbox → exit 1, nothing written');
+  ok(c.status === 1 && /cannot read "inbox"/.test(cj(c).error) && jsnap() === js0, 'broken inbox → exit 1, nothing written: ' + (cj(c) && cj(c).error));
   // still CLI-only: no MCP surface promotes into the journal
   sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }, callP(2, 'promote', { inbox: 'inbox', hash: jh.a, to: 'dawn-journal' })], { OPENCANON_CONFIG: jcfg });
   ok(!byId(1).result.tools.some(x => /promot/.test(x.name)) && byId(2).error && byId(2).error.code === -32602 && jsnap() === js0, 'local stdio MCP with a journal target configured: no promote tool, a call is "Unknown tool", nothing written');
@@ -721,6 +721,87 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   fs.rmSync(jdir, { recursive: true, force: true });
 
   fs.rmSync(qdir, { recursive: true, force: true });
+
+  // --- step 10: inbox review — every captured item × every registered target, derived on each run -------------------
+  const I = require('./surfaces/inbox.js');
+  ok(JSON.stringify(Object.keys(I.CITES).sort()) === JSON.stringify(Object.keys(P.ADAPTERS).sort()), 'inbox review indexes every promotion target format (a new adapter without a review index fails here)');
+  const RA = 'Seams fail loudly #canon\nbody', RB = 'Journal card item #dawn', RC = 'Cited by both', RD = 'Nobody cites me #todo';
+  const rh = { a: W.enrich(RA).hash, b: W.enrich(RB).hash, c: W.enrich(RC).hash, d: W.enrich(RD).hash };
+  ok(JSON.stringify(C.inboxItems([QE(RA, '2026-12-07T18:00:00.000Z'), QE(RD, '2026-12-07T18:03:00.000Z')].join('\n') + '\n').map(x => [x.title, x.tags.join()])) === '[["Seams fail loudly #canon","canon"],["Nobody cites me #todo","todo"]]' &&
+    !('text' in C.inboxItems(QE(RA, '2026-12-07T18:00:00.000Z'))[0]), 'client inboxItems: every item in file order — at, hash, title, tags; never the body text');
+  { let t = false; try { C.inboxItems('{oops\n'); } catch (e) { t = /^inbox:/.test(e.message); } ok(t, 'client inboxItems on a broken inbox throws (never a partial list)'); }
+  const rdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencanon-review-')), rcfg = path.join(rdir, 'sources.json');
+  fs.writeFileSync(path.join(rdir, 'inbox.jsonl'), [QE(RA, '2026-12-07T18:00:00.000Z'), QE(RB, '2026-12-07T18:01:00.000Z'), QE(RC, '2026-12-07T18:02:00.000Z'), QE(RD, '2026-12-07T18:03:00.000Z')].join('\n') + '\n');
+  fs.writeFileSync(path.join(rdir, 'empty.jsonl'), '');
+  const rev = (id, h) => '{"ts": "2026-12-07T11:00:00-07:00", "rule_id": "' + id + '", "event": "stated", "note": "Owner capture (opencanon:' + h + ')"}\n';
+  fs.writeFileSync(path.join(rdir, 'ledger.jsonl'), LEDGER + rev('seams-fail-loudly', rh.a) + rev('cited-by-both', rh.c));
+  const rcards = Object.assign({}, JC1, { ref: 'opencanon:' + rh.b }), rcards2 = Object.assign({}, JC2, { ref: 'opencanon:' + rh.c });
+  fs.writeFileSync(path.join(rdir, 'changelog.html'), '<!doctype html>\n<script>\n    var ENTRIES = [\n' + jcard(rcards) + ',\n' + jcard(rcards2) + '\n];\n</script>\n');
+  fs.writeFileSync(path.join(rdir, 'broken.jsonl'), '{"ts":"x"}\n');
+  fs.writeFileSync(path.join(rdir, 'broken.html'), '<p>no entries here</p>\n');
+  const rsrc = extra => JSON.stringify({ sources: Object.assign({
+    inbox: { path: 'inbox.jsonl', format: 'inbox', capture: true }, empty: { path: 'empty.jsonl', format: 'inbox' },
+    'dawn-ledger': { path: 'ledger.jsonl', format: 'ledger' }, 'dawn-journal': { path: 'changelog.html', format: 'journal-cards' },
+    registry2: { path: 'ledger.jsonl', format: 'journal' } }, extra || {}) });
+  fs.writeFileSync(rcfg, rsrc());
+  const renv = { OPENCANON_CONFIG: rcfg }, rcli = args => cli(['inbox'].concat(args), 'throw', renv);
+  const rsnap0 = snap(rdir);
+  c = rcli(['inbox']);
+  let rvw = cj(c);
+  const mat = r => r ? r.items.map(x => x.title.split(' ')[0] + ':' + Object.keys(x.promoted).map(k => k + '=' + (x.promoted[k] ? 1 : 0)).join(',') + ':' + (x.unpromoted ? 'U' : 'P')).join(' | ') : null;
+  ok(c.status === 0 && rvw && rvw.ok && rvw.count === 4 && rvw.shown === 4 && mat(rvw) === 'Nobody:dawn-ledger=0,dawn-journal=0:U | Cited:dawn-ledger=1,dawn-journal=1:P | Journal:dawn-ledger=0,dawn-journal=1:P | Seams:dawn-ledger=1,dawn-journal=0:P',
+    'inbox <id> → exit 0, items × targets matrix correct, newest first (ledger cites a+c, journal card refs b+c, d none): ' + mat(rvw));
+  ok(rvw && JSON.stringify(rvw.targets.map(t => [t.id, t.format, t.cites])) === '[["dawn-ledger","ledger",2],["dawn-journal","journal-cards",2]]' && rvw.items.every(x => /^[0-9a-f]{12}$/.test(x.ref) && x.hash.indexOf('sha256:' + x.ref) === 0) && rvw.items[0].tags.join() === 'todo' && rvw.items[0].at === '2026-12-07T18:03:00.000Z' && !rvw.items.some(x => 'text' in x),
+    'every registered promotion target is in play (a journal-format source is not); each row: at, 12-hex ref (a valid promote prefix), title, tags — no body text');
+  c = rcli(['inbox', '--unpromoted']); rvw = cj(c);
+  ok(c.status === 0 && rvw.shown === 1 && rvw.count === 4 && rvw.items[0].hash === rh.d && rvw.filter.unpromoted === true, '--unpromoted → only the item no target cites');
+  c = rcli(['inbox', '--to', 'dawn-ledger', '--unpromoted']); rvw = cj(c);
+  ok(c.status === 0 && rvw.filter.to === 'dawn-ledger' && rvw.targets.length === 1 && JSON.stringify(rvw.items.map(x => x.hash)) === JSON.stringify([rh.d, rh.b]) && rvw.items.every(x => Object.keys(x.promoted).join() === 'dawn-ledger'), '--to dawn-ledger --unpromoted → the items the ledger does not cite (journal-only item b included), only that target judged');
+  c = rcli(['inbox', '--to', 'dawn-journal']); rvw = cj(c);
+  ok(c.status === 0 && mat(rvw) === 'Nobody:dawn-journal=0:U | Cited:dawn-journal=1:P | Journal:dawn-journal=1:P | Seams:dawn-journal=0:U', '--to dawn-journal → state against the journal cards only');
+  c = rcli(['empty']); rvw = cj(c);
+  ok(c.status === 0 && rvw.count === 0 && rvw.shown === 0 && rvw.items.length === 0, 'an empty inbox → exit 0, zero items (empty is valid, not an error)');
+  // derived on every run: land a citation in the target → the next review shows it promoted, with nothing stored anywhere
+  fs.appendFileSync(path.join(rdir, 'ledger.jsonl'), rev('nobody-cites-me', rh.d));
+  c = rcli(['inbox', '--unpromoted', '--to', 'dawn-ledger']); rvw = cj(c);
+  ok(c.status === 0 && JSON.stringify(rvw.items.map(x => x.hash)) === JSON.stringify([rh.b]), 'derived, never stored: a new citation in the target flips the item on the very next run');
+  fs.writeFileSync(path.join(rdir, 'ledger.jsonl'), LEDGER + rev('seams-fail-loudly', rh.a) + rev('cited-by-both', rh.c));
+  ok(snap(rdir) === rsnap0, 'inbox review wrote nothing: every fixture file byte-identical after all runs (the one edit above was the test\'s own, reverted)');
+  // a broken inbox or target → exit 1, never "unpromoted"
+  const rbad = [
+    ['broken ledger target in play', { 'dawn-ledger': { path: 'broken.jsonl', format: 'ledger' } }, ['inbox'], /cannot read "dawn-ledger"/],
+    ['broken journal target in play', { 'dawn-journal': { path: 'broken.html', format: 'journal-cards' } }, ['inbox', '--unpromoted'], /cannot read "dawn-journal"/],
+    ['missing target file', { 'dawn-journal': { path: 'gone.html', format: 'journal-cards' } }, ['inbox'], /ENOENT/],
+    ['broken named target', { 'dawn-ledger': { path: 'broken.jsonl', format: 'ledger' } }, ['inbox', '--to', 'dawn-ledger', '--unpromoted'], /cannot read "dawn-ledger"/],
+    ['broken inbox', { inbox: { path: 'broken.jsonl', format: 'inbox' } }, ['inbox'], /cannot read "inbox"/],
+    ['missing inbox file', { inbox: { path: 'nope.jsonl', format: 'inbox' } }, ['inbox'], /ENOENT/],
+    ['inbox and target both broken → the inbox is named (deterministic order)', { inbox: { path: 'broken.jsonl', format: 'inbox' }, 'dawn-journal': { path: 'broken.html', format: 'journal-cards' } }, ['inbox'], /cannot read "inbox"/],
+    ['unknown inbox', {}, ['nosuch'], /no inbox "nosuch"/],
+    ['not an inbox', {}, ['dawn-ledger'], /not an inbox/],
+    ['public source as inbox', {}, ['journal'], /public source/],
+    ['unknown --to', {}, ['inbox', '--to', 'nosuch'], /no target "nosuch"/],
+    ['--to a non-target format', {}, ['inbox', '--to', 'registry2'], /not a promotion target/],
+    ['--to a public source', {}, ['inbox', '--to', 'registry'], /public source/]
+  ];
+  for (const [name, extra, args, re] of rbad) {
+    fs.writeFileSync(rcfg, rsrc(extra));
+    const before = snap(rdir);
+    c = rcli(args);
+    ok(c.status === 1 && cj(c) && cj(c).ok === false && !('items' in cj(c)) && re.test(cj(c).error) && re.test(c.stderr) && snap(rdir) === before, 'inbox review fails → exit 1, no items listed, nothing written — ' + name + ' (' + (cj(c) && cj(c).error) + ')');
+  }
+  fs.writeFileSync(rcfg, '{not json');
+  c = rcli(['inbox']);
+  ok(c.status === 1 && /not JSON/.test(c.stderr), 'inbox review with a broken config → exit 1 + the config error');
+  fs.writeFileSync(rcfg, rsrc());
+  for (const args of [[], ['inbox', 'extra'], ['inbox', '--to'], ['--unpromoted']]) { c = rcli(args); ok(c.status === 2, 'inbox usage error → exit 2: [' + args.join(' ') + '] got ' + c.status + ' ' + c.stderr.slice(0, 80)); }
+  // boundary: read-only, CLI-only — no MCP surface lists it; the public /mcp is unchanged
+  ok(!/writeFile|appendFile|openSync|writeSync|mkdir|rename|unlink|rmSync|rmdir|copyFile|truncate|createWriteStream|child_process|require\(['"]\.\/write/.test(read('surfaces/inbox.js')), 'inbox.js calls no write API, spawns nothing, never loads the write surface');
+  ok(/require\('\.\.\/surfaces\/inbox\.js'\)/.test(read('bin/opencanon.js')) && !/inbox\.js|review\(/.test(['surfaces/local.js', 'surfaces/mcp.js', 'functions/mcp.js', 'v1/canon.js'].map(code).join('\n')), 'only the CLI loads inbox.js (neither MCP surface nor the client)');
+  sm = stdio([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }, callP(2, 'inbox', { inbox: 'inbox' })], renv);
+  ok(!byId(1).result.tools.some(x => /inbox|review/.test(x.name)) && byId(2).error && byId(2).error.code === -32602, 'local stdio MCP: no inbox-review tool, a call is "Unknown tool"');
+  t = await rpc('tools/list');
+  ok(JSON.stringify(t.result.tools.map(x => x.name)) === '["read_source","get_product"]', 'public /mcp tools/list unchanged after step 10: read_source + get_product');
+  fs.rmSync(rdir, { recursive: true, force: true });
 
   fs.rmSync(zdir, { recursive: true, force: true });
   fs.rmSync(wdir, { recursive: true, force: true });
@@ -754,9 +835,10 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(/Step 5 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon mcp/.test(i18n.statusBody.en) && /shipped 2026-12-07/.test(i18n.r5.en), 'STATUS + roadmap: step 5 (private sources, local) shipped');
   ok(/Step 6 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon capture/.test(i18n.statusBody.en) && /--apply/.test(i18n.statusBody.en) && /gated writes[^]*shipped 2026-12-07/i.test(i18n.r6.en), 'STATUS + roadmap: step 6 (gated writes, local) shipped');
   ok(/Step 7 \(2026-12-07\)/.test(i18n.statusBody.en) && /propose_capture/.test(i18n.statusBody.en) && /never the approval token/.test(i18n.statusBody.en) && /propose_capture[^]*shipped 2026-12-07/.test(i18n.r7.en), 'STATUS + roadmap: step 7 (agent proposes, owner applies) shipped');
-  ok(/^Step 9 shipped 2026-12-07/.test(i18n.statusBody.en) && /opencanon promote inbox HASH --to dawn-journal/.test(i18n.statusBody.en) && /answer 200/.test(i18n.statusBody.en) && /OpenCanon writes nothing/.test(i18n.statusBody.en) && /Step 8 \(2026-12-07\)[^]*--to dawn-ledger/.test(i18n.statusBody.en) && /^第九步/.test(i18n.statusBody.zh) && /第八步（2026-12-07）/.test(i18n.statusBody.zh) && /Promote[^]*shipped 2026-12-07/.test(i18n.r8.en) && /Progress Journal[^]*shipped 2026-12-07/.test(i18n.r9.en) && /Inbox review/.test(i18n.r10.en) && /data-i18n="r10"/.test(html), 'STATUS + roadmap: step 9 (journal promotion through dawn-studio\'s gate) shipped, step 10 (inbox review) next');
-  ok(/^Not built yet: an inbox review/.test(i18n.statusNot.en) && /\(step 10\)/.test(i18n.statusNot.en) && /only propose/.test(i18n.statusNot.en) && /own gate/.test(i18n.statusNot.en), 'STATUS: the journal target no longer "not built" — step 10 (inbox review) is; agents still only propose');
-  ok([4, 5, 6, 7, 8, 9].every(n => new RegExp('^' + n + '\\. [^\\n]*\\*\\*shipped 2026-12-07\\*\\*', 'm').test(read('BRIEF.md'))) && /^10\. Inbox review/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–9 shipped, step 10 (inbox review) next');
+  ok(/Step 9 \(2026-12-07\)/.test(i18n.statusBody.en) && /opencanon promote inbox HASH --to dawn-journal/.test(i18n.statusBody.en) && /answer 200/.test(i18n.statusBody.en) && /OpenCanon writes nothing/.test(i18n.statusBody.en) && /Step 8 \(2026-12-07\)[^]*--to dawn-ledger/.test(i18n.statusBody.en) && /第九步（2026-12-07）/.test(i18n.statusBody.zh) && /第八步（2026-12-07）/.test(i18n.statusBody.zh) && /Promote[^]*shipped 2026-12-07/.test(i18n.r8.en) && /Progress Journal[^]*shipped 2026-12-07/.test(i18n.r9.en) && /data-i18n="r10"/.test(html), 'STATUS + roadmap: step 9 (journal promotion through dawn-studio\'s gate) still described');
+  ok(/^Step 10 shipped 2026-12-08/.test(i18n.statusBody.en) && /opencanon inbox inbox/.test(i18n.statusBody.en) && /--unpromoted/.test(i18n.statusBody.en) && /fails instead of calling an item "unpromoted"/.test(i18n.statusBody.en) && /^第十步/.test(i18n.statusBody.zh) && /Inbox review[^]*shipped 2026-12-08/.test(i18n.r10.en) && /2026-12-08 已出/.test(i18n.r10.zh) && /read-only tool on the local MCP/.test(i18n.r11.en) && i18n.r11.zh && /data-i18n="r11"/.test(html), 'STATUS + roadmap: step 10 (inbox review) shipped 2026-12-08, step 11 (agent sees the backlog) next');
+  ok(/^Not built yet: an AI agent reading that backlog/.test(i18n.statusNot.en) && /\(step 11\)/.test(i18n.statusNot.en) && /only propose/.test(i18n.statusNot.en) && /own gate/.test(i18n.statusNot.en) && /第十一步/.test(i18n.statusNot.zh), 'STATUS: the inbox review no longer "not built" — step 11 is; agents still only propose');
+  ok([4, 5, 6, 7, 8, 9].every(n => new RegExp('^' + n + '\\. [^\\n]*\\*\\*shipped 2026-12-07\\*\\*', 'm').test(read('BRIEF.md'))) && /^10\. Inbox review[^\n]*\*\*shipped 2026-12-08\*\*/m.test(read('BRIEF.md')) && /^11\. Agent sees the backlog[^\n]*\(next\)/m.test(read('BRIEF.md')), 'BRIEF roadmap: steps 4–10 shipped, step 11 (agent sees the backlog) next');
   ok(/<link rel="canonical" href="https:\/\/opencanon\.dawnstudio\.app\/">/.test(html) && /og:image/.test(html), 'canonical + media card intact');
 
   // --- live seam ------------------------------------------------------------

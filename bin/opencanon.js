@@ -12,12 +12,15 @@
  *                                 (step 8: prepare one item's promotion — prints the change + the target repo's gate; writes nothing)
  *   opencanon promote <inbox> <hash> --to <journal-id> --cat … --img … --url …
  *                                 (step 9: the same, into the Dawn Progress Journal — one entry → card + feed item + md section)
+ *   opencanon inbox <inbox> [--unpromoted] [--to <target-id>]
+ *                                 (step 10: every captured item + its promotion state, derived from each registered target; reads only)
  *
  * Prints the result as JSON on stdout. Same contract as the client: never a stale or
  * invented value. Exit codes: 0 = read ok; 1 = read failed or no such product (the
  * failure is printed, and repeated on stderr); 2 = usage error. `capture`: 0 = proposal shown, entry
  * written, or already held (duplicate); 1 = refused or failed (nothing written). `promote`: 0 = change prepared
- * (or already promoted); 1 = refused or failed. promote never writes, on any path.
+ * (or already promoted); 1 = refused or failed. promote never writes, on any path. `inbox`: 0 = review listed;
+ * 1 = the inbox or a target in play is broken (never shown as "unpromoted").
  */
 'use strict';
 const C = require('../v1/canon.js');
@@ -25,6 +28,7 @@ const { getProduct } = require('../surfaces/mcp.js'); // the same product answer
 const L = require('../surfaces/local.js'); // the owner's private sources (local config, never public)
 const W = require('../surfaces/write.js'); // step 6: the one gated write (local inbox only)
 const P = require('../surfaces/promote.js'); // step 8/9: prepare a promotion (reads only; the repo's gate lands it)
+const I = require('../surfaces/inbox.js'); // step 10: inbox review — promotion state derived from the targets (reads only)
 
 // step 9: the journal target's fields, flag → card field (Playbook "Entry format"). The inbox item gives the date,
 // the English title and body by default; everything else comes from these flags or the promotion is refused.
@@ -49,6 +53,8 @@ function usage(local) {
     '                    --img <https 200> --fit <cover|contain> --url <https 200> --link-en <t> --link-zh <t>',
     '                    [--title-en <t>] [--text-en <t>] [--slug <kebab>] [--date YYYY-MM-DD]',
     '                                    prepare one Progress Journal entry: card + feed item + md section from one entry (writes nothing)',
+    '  opencanon inbox <inbox> [--unpromoted] [--to <target-id>]',
+    '                                    every captured item + its promotion state per registered target, derived now (reads only)',
     '  opencanon --version | --help',
     '',
     'exit: 0 ok · 1 read failed / no such product / broken private config / capture refused (never a stale or invented value; nothing written) · 2 usage error',
@@ -124,6 +130,20 @@ async function main(argv) {
     const fields = {};
     for (const f of Object.keys(JOURNAL_FLAGS)) if (has(flags, f)) fields[JOURNAL_FLAGS[f]] = flags[f];
     return answer(await P.promote(rest[0], rest[1], { local, opts, to: flags['--to'], ruleId: flags['--rule-id'], scope: flags['--scope'], fields }));
+  }
+  if (cmd === 'inbox') {
+    const rest = argv.slice(1);
+    let to, unpromoted = false;
+    const ti = rest.indexOf('--to');
+    if (ti !== -1) {
+      to = rest[ti + 1];
+      if (to === undefined || to.indexOf('--') === 0) { process.stderr.write('opencanon: --to needs a target id\n\n' + USAGE + '\n'); return 2; }
+      rest.splice(ti, 2);
+    }
+    const ui = rest.indexOf('--unpromoted');
+    if (ui !== -1) { unpromoted = true; rest.splice(ui, 1); }
+    if (rest.length !== 1 || rest[0].indexOf('--') === 0) { process.stderr.write('opencanon: inbox <inbox-id> [--unpromoted] [--to <target-id>]\n\n' + USAGE + '\n'); return 2; }
+    return answer(await I.review(rest[0], { local, opts, to, unpromoted }));
   }
   process.stderr.write(USAGE + '\n');
   return 2;

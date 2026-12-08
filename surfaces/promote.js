@@ -331,7 +331,8 @@ function promote(inboxId, ref, o) {
     if (!to) throw new Error('name the canon target: --to <canon-id>');
     inboxOf(inboxId, o.local);
     var t = targetOf(to, o.local), a = ADAPTERS[t.s.format];
-    return Promise.all([readRaw(inboxId, o.opts), readRaw(to, o.opts)]).then(function (raws) {
+    // inbox first, then the target: when both are broken the error is always the inbox's (deterministic, no race)
+    return readRaw(inboxId, o.opts).then(function (box) { return readRaw(to, o.opts).then(function (tgt) { return [box, tgt]; }); }).then(function (raws) {
       var entry = C.inboxEntry(raws[0], ref);
       t.raw = raws[1];
       return Promise.resolve(a.index(raws[1], t, o)).then(function (idx) {
@@ -354,4 +355,4 @@ function promote(inboxId, ref, o) {
   }).catch(function (e) { return { ok: false, from: inboxId, to: to || null, error: String(e && e.message || e) }; });
 }
 
-module.exports = { promote: promote, slug: slug, zonedIso: zonedIso, ledgerLine: ledgerLine, journalFaces: journalFaces, feedDate: feedDate, journalCheck: journalCheck, check200: check200, ADAPTERS: ADAPTERS, APPLY_PY: APPLY_PY };
+module.exports = { promote: promote, slug: slug, zonedIso: zonedIso, ledgerLine: ledgerLine, journalFaces: journalFaces, feedDate: feedDate, journalCheck: journalCheck, check200: check200, ADAPTERS: ADAPTERS, APPLY_PY: APPLY_PY, readRaw: readRaw, inboxOf: inboxOf };

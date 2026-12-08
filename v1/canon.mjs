@@ -16,6 +16,7 @@ export const inboxEntry = C.inboxEntry;
 export const ledgerIndex = C.ledgerIndex;
 export const parseJournalCards = C.parseJournalCards;
 export const parseFeed = C.parseFeed;
+export const inboxItems = C.inboxItems;
 export const journalIndex = C.journalIndex;
 export const PARSERS = C.PARSERS;
 export const product = C.product;

@@ -19,7 +19,7 @@
  * ONE client for every Dawn site (step 3), served at a stable, versioned URL:
  *   classic script  https://opencanon.dawnstudio.app/v1/canon.js   -> globalThis.OpenCanon
  *   ES module       https://opencanon.dawnstudio.app/v1/canon.mjs  -> import { read, product } ...
- *   Node / bundlers npm i github:hectorchanht/opencanon#v1.5.0    -> require('opencanon') / import
+ *   Node / bundlers npm i github:hectorchanht/opencanon#v1.6.0    -> require('opencanon') / import
  * /v1/ only ever gets contract-compatible changes (same never-reject / never-invent
  * contract, same names); a breaking change ships as /v2/ beside it. Do not copy this
  * file into another site — import it, so every site reads through one client.
@@ -173,6 +173,21 @@
       tags: Array.isArray(e.tags) ? e.tags : [], urls: Array.isArray(e.urls) ? e.urls : [], via: e.via || null };
   }
 
+  // Step 10 (inbox review) — inboxItems(text) → every captured item, in file order: [{ at, hash, title, tags }].
+  // Title and tags only, never the body text. Validates strictly first (parseInbox), so a broken inbox throws —
+  // a review never lists a partial inbox. Pure; read() itself is unchanged.
+  function inboxItems(text) {
+    parseInbox(text);
+    var out = [];
+    text.split(/\r?\n/).forEach(function (l) {
+      if (!l.trim()) return;
+      var e = JSON.parse(l);
+      out.push({ at: e.at, hash: e.hash, title: typeof e.title === 'string' ? e.title : e.text.split('\n')[0],
+        tags: Array.isArray(e.tags) ? e.tags.filter(function (t) { return typeof t === 'string'; }) : [] });
+    });
+    return out;
+  }
+
   // ledgerIndex(text) → { ruleIds:[...distinct], refs:[sha256:… of inbox items an event's note cites as
   // "opencanon:sha256:<hex>"] }. Ids and hashes only — note text never comes back. Throws if parseLedger does.
   function ledgerIndex(text) {
@@ -307,7 +322,7 @@
       .then(function (r) { clearTimeout(timer); return r; });
   }
 
-  var api = { version: '1.5.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, parseJournalCards: parseJournalCards, parseFeed: parseFeed, inboxEntry: inboxEntry, ledgerIndex: ledgerIndex, journalIndex: journalIndex, product: product, read: read };
+  var api = { version: '1.6.0', SOURCES: SOURCES, PARSERS: PARSERS, parseJournal: parseJournal, parseRegistry: parseRegistry, parseLedger: parseLedger, parseInbox: parseInbox, parseJournalCards: parseJournalCards, parseFeed: parseFeed, inboxEntry: inboxEntry, inboxItems: inboxItems, ledgerIndex: ledgerIndex, journalIndex: journalIndex, product: product, read: read };
   if (root) root.OpenCanon = api;
   if (typeof module !== 'undefined' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : typeof self !== 'undefined' ? self : this);
