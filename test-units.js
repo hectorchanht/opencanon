@@ -2,6 +2,7 @@
 // OpenCanon unit tests for code paths test.js reaches only end to end (or not at all). `node test-units.js` (offline).
 // Added by the 2026-12-07 coverage burn: inboxEntry / ledgerIndex (the promote lookups), the capture gate's
 // target refusals + stale-token refusal + append-without-trailing-newline, shq / gitRoot, check200.
+// 2026-12-08 burn: MCP protocol edges (mcpOne / handle), serveStdio framing + order + batches, propose_capture gating, loadLocal shapes.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -134,6 +135,100 @@ const item = (hash, extra) => JSON.stringify(Object.assign({ at: '2026-12-01T00:
   // local inbox, and the read then fails as "timed out" (seen 2026-12-07: 2 FAIL + a crash at test.js:525).
   const slow = await C.read('inbox', { sources: local.sources, readFile: () => new Promise(r => setTimeout(() => r('late'), 200)), timeoutMs: 20 });
   ok(slow.ok === false && /timed out after 20 ms/.test(slow.error) && !('value' in slow), 'a private file read slower than timeoutMs → ok:false timed out (never a stale or partial value)');
+
+  // --- 2026-12-08 burn: MCP protocol edges (mcpOne / handle) and the local stdio server's framing ----
+  const M = require('./surfaces/mcp.js');
+  const L = require('./surfaces/local.js');
+  const { PassThrough } = require('stream');
+  const noFetch = () => { throw new Error('network used'); };
+
+  // mcpOne: malformed requests, protocol fallback, argument shapes, the defensive catch
+  let m = await M.mcpOne({ id: 5, method: 'ping' });
+  ok(m.error.code === -32600 && m.id === 5, 'mcpOne: no jsonrpc:"2.0" → -32600, id echoed');
+  ok((await M.mcpOne(null)).error.code === -32600 && (await M.mcpOne(null)).id === null, 'mcpOne: null message → -32600, id null');
+  ok((await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 7 })).error.code === -32600, 'mcpOne: non-string method → -32600');
+  m = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '1999-01-01' } });
+  ok(m.result.protocolVersion === M.PROTOCOLS[0], 'mcpOne initialize: an unknown protocolVersion → the newest supported, not the echo');
+  m = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+  ok(m.result.protocolVersion === M.PROTOCOLS[0] && !/local/.test(m.result.serverInfo.title) && !/propose_capture/.test(m.result.instructions), 'mcpOne initialize: no params → defaults; public title/instructions name no local or write tool');
+  m = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_source', arguments: 'journal' } }, { fetch: noFetch });
+  ok(m.result.isError && m.result.structuredContent.source === null && /unknown source/.test(m.result.structuredContent.error), 'tools/call: non-object arguments → treated as {} → isError unknown source (no read)');
+  m = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_source', arguments: { id: 42 } } }, { fetch: noFetch });
+  ok(m.result.isError && m.result.structuredContent.source === 42, 'tools/call read_source: a non-string id → isError, no read');
+  m = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_source', arguments: { id: 'constructor' } } }, { fetch: noFetch });
+  ok(m.result.isError && /unknown source/.test(m.result.structuredContent.error), 'tools/call read_source: a prototype key is not a source');
+  m = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'propose_capture', arguments: { target: 'inbox', text: 'x' } } }, { fetch: noFetch });
+  ok(m.error && m.error.code === -32602, 'public mcpOne: propose_capture is an unknown tool (no o.propose)');
+  m = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'propose_capture', arguments: { target: 'inbox', text: 'x' } } }, { propose: () => Promise.reject(new Error('boom')) });
+  ok(m.result && m.result.isError && m.result.structuredContent.ok === false && m.result.structuredContent.error === 'boom', 'tools/call: a runner that rejects → isError result carrying the error (never a JSON-RPC crash)');
+  m = await M.mcpOne({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'toString', arguments: {} } });
+  ok(m.error && m.error.code === -32602, 'tools/call: a prototype key is not a tool');
+  const gp = await M.getProduct('', { fetch: noFetch });
+  ok(gp.ok === false && gp.slug === null && gp.error === 'slug is required', 'getProduct(""): refused before any read');
+
+  // handle(): the HTTP edges the public /mcp must answer
+  const req = (method, body) => new Request('https://x/mcp', body === undefined ? { method } : { method, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  let hr = await M.handle(req('OPTIONS'), { CF_PAGES_COMMIT_SHA: 'v1' });
+  ok(hr.status === 204 && (await hr.text()) === '' && hr.headers.get('access-control-allow-origin') === '*' && /POST/.test(hr.headers.get('access-control-allow-methods')) && hr.headers.get('x-opencanon-version') === 'v1', 'handle OPTIONS → 204, empty, CORS preflight headers');
+  hr = await M.handle(req('POST', []), {}, noFetch);
+  ok(hr.status === 400 && (await hr.json()).error.code === -32600, 'handle: empty batch → 400 / -32600');
+  hr = await M.handle(req('POST', [{ jsonrpc: '2.0', method: 'notifications/initialized' }, { jsonrpc: '2.0', id: 9, method: 'ping' }]), {}, noFetch);
+  let hb = await hr.json();
+  ok(hr.status === 200 && Array.isArray(hb) && hb.length === 1 && hb[0].id === 9, 'handle: batch with a notification → array without it');
+  hr = await M.handle(req('POST', [{ jsonrpc: '2.0', method: 'notifications/initialized' }]), {}, noFetch);
+  ok(hr.status === 202 && (await hr.text()) === '', 'handle: batch of notifications only → 202, no body');
+  hr = await M.handle(req('POST', [{ id: 1 }, { jsonrpc: '2.0', id: 2, method: 'ping' }]), {}, noFetch);
+  hb = await hr.json();
+  ok(hr.status === 200 && hb[0].error.code === -32600 && hb[1].result, 'handle: one invalid member of a batch fails alone');
+  hr = await M.handle(req('PUT', '{}'), {});
+  ok(hr.status === 405 && hr.headers.get('x-opencanon-version') === null, 'handle PUT → 405; no version header without CF_PAGES_COMMIT_SHA');
+
+  // the local stdio server: framing, order, batches, and when propose_capture exists
+  const stdio = async (chunks, lcl, extra) => {
+    const input = new PassThrough(), output = new PassThrough();
+    let out = ''; output.on('data', d => { out += d; });
+    const done = L.serveStdio(input, output, lcl, Object.assign({ fetch: noFetch, timeoutMs: 2000 }, extra || {}));
+    for (const c of chunks) { input.write(c); await new Promise(r => setImmediate(r)); }
+    input.end();
+    await done;
+    return out.split('\n').filter(Boolean).map(x => JSON.parse(x));
+  };
+  const ping = id => JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' });
+  const ping1 = ping(1);
+  let so = await stdio([ping1.slice(0, 10), ping1.slice(10) + '\n', ping(2) + '\r\n', '\n  \n', ping(3)], { sources: {}, error: null });
+  ok(so.length === 3 && so.map(x => x.id).join() === '1,2,3' && so.every(x => x.result), 'stdio: a message split across chunks, a CRLF line, blank lines and a last line without \\n all parse');
+  const slowLocal = { sources: { led: { id: 'led', kind: 'file', path: '/nowhere/led.jsonl', url: 'file:///nowhere/led.jsonl', format: 'ledger', capture: false } }, error: null };
+  const slowRead = () => new Promise(r => setTimeout(() => r('{"ts":"2026-11-19T00:00:00Z","rule_id":"a","event":"stated"}\n'), 80));
+  so = await stdio([JSON.stringify({ jsonrpc: '2.0', id: 'slow', method: 'tools/call', params: { name: 'read_source', arguments: { id: 'led' } } }) + '\n' + ping('fast') + '\n{oops\n'], slowLocal, { readFile: slowRead });
+  ok(so.map(x => x.id).join() === 'slow,fast,' && so[0].result.isError === false && so[0].result.structuredContent.value.count === 1 && so[2].error.code === -32700, 'stdio: replies keep request order (a slow read is not overtaken by a ping or a parse error)');
+  so = await stdio([JSON.stringify([{ jsonrpc: '2.0', method: 'notifications/initialized' }]) + '\n' + JSON.stringify([JSON.parse(ping(4)), { jsonrpc: '2.0', method: 'notifications/x' }]) + '\n'], { sources: {}, error: null });
+  ok(so.length === 1 && Array.isArray(so[0]) && so[0].length === 1 && so[0][0].id === 4, 'stdio: a batch of notifications sends nothing; a mixed batch drops the notification');
+  const capLocal = err => ({ sources: { inbox: { id: 'inbox', kind: 'file', path: path.join(dir, 'never.jsonl'), url: 'file://x', format: 'inbox', capture: true } }, error: err });
+  const list = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }), callProp = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'propose_capture', arguments: { target: 'inbox', text: 'x' } } });
+  so = await stdio([list + '\n' + callProp + '\n'], capLocal('config broken'));
+  ok(!so[0].result.tools.some(t => t.name === 'propose_capture') && so[1].error.code === -32602, 'stdio: a broken config → no propose_capture tool (listed or callable)');
+  so = await stdio([list + '\n'], capLocal(null));
+  const pt = so[0].result.tools.find(t => t.name === 'propose_capture');
+  ok(pt && JSON.stringify(pt.inputSchema.properties.target.enum) === '["inbox"]' && pt.annotations.readOnlyHint && !pt.annotations.destructiveHint, 'stdio: a sound capture target → propose_capture listed, enum = the targets, read-only hint');
+  so = await stdio([list + '\n'], { sources: { led: slowLocal.sources.led }, error: null });
+  ok(!so[0].result.tools.some(t => t.name === 'propose_capture'), 'stdio: private sources but no capture target → no propose_capture');
+
+  // loadLocal: the remaining config shapes
+  const cdir = path.join(dir, 'cfg'); fs.mkdirSync(cdir);
+  let lr = L.loadLocal({ HOME: dir, OPENCANON_CONFIG: cdir });
+  ok(lr.exists === true && /^config .*: /.test(lr.error) && Object.keys(lr.sources).length === 0, 'loadLocal: config path is a directory → an error (exists), not "no config"');
+  const cf = path.join(cdir, 's.json');
+  fs.writeFileSync(cf, JSON.stringify({ sources: { a: { path: '~/x.jsonl', format: 'ledger', owner: 7 }, b: { path: 'rel/y.jsonl', format: 'inbox' } } }));
+  lr = L.loadLocal({ HOME: '/home/fixture', OPENCANON_CONFIG: cf });
+  ok(!lr.error && lr.sources.a.path === '/home/fixture/x.jsonl' && lr.sources.a.owner === null && lr.sources.b.path === path.join(cdir, 'rel/y.jsonl') && lr.sources.b.capture === false, 'loadLocal: ~ expands to HOME, a non-string owner → null, capture defaults to false');
+  fs.writeFileSync(cf, JSON.stringify({ sources: [] }));
+  ok(/no "sources" object/.test(L.loadLocal({ HOME: dir, OPENCANON_CONFIG: cf }).error), 'loadLocal: "sources" as an array → error');
+  fs.writeFileSync(cf, 'null');
+  ok(/no "sources" object/.test(L.loadLocal({ HOME: dir, OPENCANON_CONFIG: cf }).error), 'loadLocal: JSON null → error, no crash');
+  fs.writeFileSync(cf, JSON.stringify({ sources: { a: { path: 'x', format: 'ledger' }, constructor: { path: 'y', format: 'ledger' } } }));
+  lr = L.loadLocal({ HOME: dir, OPENCANON_CONFIG: cf });
+  ok(lr.error === null && Object.keys(lr.sources).sort().join() === 'a,constructor', 'loadLocal: an id named like a prototype key is just an id (no collision with SOURCES)');
+  ok(L.localOpts({ sources: { a: 1 } }, { timeoutMs: 5 }).timeoutMs === 5 && typeof L.localOpts({ sources: {} }).readFile === 'function', 'localOpts: carries the file reader and merges extra opts');
 
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(passed + ' passed, ' + failed + ' failed');
