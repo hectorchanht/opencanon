@@ -8,7 +8,7 @@
   },
   "accent": "#ff8a3d",
   "line": "var(--line)",
-  "maxWidth": "720px",
+  "maxWidth": "680px",
   "header": {
     "actions": "<div class=\"lang-switch\" role=\"group\" aria-label=\"Language\"><button type=\"button\" data-lang=\"en\" aria-pressed=\"true\">EN</button><button type=\"button\" data-lang=\"zh\" aria-pressed=\"false\">繁中</button></div>"
   },
