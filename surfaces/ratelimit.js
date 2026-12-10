@@ -3,12 +3,17 @@
  *
  * Shape: the Dawn fixed-window limiter (clipbin functions/_lib.js `rateLimit(env, key, max, windowMs)`,
  * dawn-admin `rateLimit`): one key per client IP, `max` requests per `windowMs`, the N+1th answers 429
- * with a JSON body and Retry-After. Difference, on purpose: the store is in memory, not D1.
- *   - /mcp is read-only and stateless; its only cost is invocations. A D1 row per request would add a
- *     billable write to every read and a binding this project does not have.
- *   - Limit, stated plainly: a Workers isolate holds the counts, so the cap is per isolate (per colo),
- *     not global. It stops one client hammering one edge; it is not a global quota. The global guard is a
- *     Cloudflare zone rate-limiting rule in front of the function (dashboard, owner's account).
+ * with a JSON body and Retry-After. Difference, on purpose: the store is not D1.
+ *   - /mcp is read-only and stateless; a D1 row per request would add a billable write to every read and
+ *     a binding this project does not have.
+ *   - Two layers. (1) In memory, per Workers isolate. (2) Shared per Cloudflare colo through the Cache API
+ *     (caches.default, free, no binding): a count per client per clock-aligned window, read then written.
+ *     Live, one edge runs several isolates, so (1) alone let a client through ~isolates × max (seen
+ *     2026-12-10: 72 calls, no 429); (2) makes the cap hold across them. A request is refused if either
+ *     layer is over. A cache error falls back to (1) alone, never to "unlimited".
+ *   - Limit, stated plainly: (2) is read-then-write, so concurrent bursts can under-count a little, and it
+ *     is per colo, not global. The blocked call is still a Function invocation: the global quota guard is a
+ *     Cloudflare zone rate-limiting rule in front of the function (owner's dashboard).
  * Pure apart from the clock (now() is injectable for tests).
  */
 'use strict';
@@ -54,20 +59,49 @@ function tooMany(r, max, windowMs) {
   });
 }
 
+// Layer (2): the shared count for this client in the current clock-aligned window, +1, through a Cache API
+// store (caches.default live; any { match, put } in tests). → { count, retryAfter }. Rejects on a cache error.
+function sharedHit(cache, request, key, windowMs, t) {
+  var win = Math.floor(t / windowMs), left = (win + 1) * windowMs - t;
+  var url = new URL('/__ratelimit/' + encodeURIComponent(key) + '/' + win, request.url).toString();
+  return Promise.resolve(cache.match(url)).then(function (hit) { return hit ? hit.text() : '0'; }).then(function (txt) {
+    var count = (parseInt(txt, 10) || 0) + 1;
+    return Promise.resolve(cache.put(url, new Response(String(count), { headers: { 'cache-control': 'max-age=' + Math.max(1, Math.ceil(left / 1000)) } })))
+      .then(function () { return { count: count, retryAfter: Math.max(1, Math.ceil(left / 1000)) }; });
+  });
+}
+
 // Pages middleware: (ctx) → Response. OPTIONS preflights pass uncounted (they never reach a source).
+// opts.cache: the shared store; default caches.default when the runtime has it (Workers), else none.
 function middleware(opts) {
-  var L = limiter(opts);
+  opts = opts || {};
+  var L = limiter(opts), now = opts.now || Date.now;
   var fn = function (ctx) {
     if (ctx.request.method === 'OPTIONS') return ctx.next();
-    var r = L.rateLimit(clientKey(ctx.request));
-    if (!r.ok) return tooMany(r, L.max, L.windowMs);
-    return Promise.resolve(ctx.next()).then(function (res) {
-      try { res.headers.set('x-ratelimit-limit', String(L.max)); res.headers.set('x-ratelimit-remaining', String(r.remaining)); } catch (e) { /* immutable headers: leave as is */ }
-      return res;
+    var key = clientKey(ctx.request), t = now();
+    var r = L.rateLimit(key);
+    var cache = has(opts, 'cache') ? opts.cache : (typeof caches !== 'undefined' && caches.default) || null;
+    var shared = !cache ? Promise.resolve(null) : sharedHit(cache, ctx.request, key, L.windowMs, t).catch(function (e) {
+      console.error('ratelimit: shared count unavailable, in-memory only — ' + (e && e.message));
+      return null;
+    });
+    return shared.then(function (s) {
+      if (s && s.count > L.max) r = { ok: false, remaining: 0, retryAfter: s.retryAfter };
+      else if (s) r.remaining = Math.min(r.remaining, L.max - s.count);
+      if (!r.ok) return tooMany(r, L.max, L.windowMs);
+      return next(ctx, r, L.max);
     });
   };
   fn.limiter = L;
   return fn;
 }
+var has = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
 
-module.exports = { MAX: MAX, WINDOW_MS: WINDOW_MS, KEEP: KEEP, limiter: limiter, clientKey: clientKey, tooMany: tooMany, middleware: middleware };
+function next(ctx, r, max) {
+  return Promise.resolve(ctx.next()).then(function (res) {
+    try { res.headers.set('x-ratelimit-limit', String(max)); res.headers.set('x-ratelimit-remaining', String(Math.max(0, r.remaining))); } catch (e) { /* immutable headers: leave as is */ }
+    return res;
+  });
+}
+
+module.exports = { sharedHit: sharedHit, MAX: MAX, WINDOW_MS: WINDOW_MS, KEEP: KEEP, limiter: limiter, clientKey: clientKey, tooMany: tooMany, middleware: middleware };

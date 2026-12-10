@@ -234,6 +234,27 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   ok(h.status === 200 && h.headers.get('x-ratelimit-limit') === '60' && h.headers.get('x-ratelimit-remaining') === '59', 'rate limit /mcp: a new window opens after 60 s (and passing responses carry x-ratelimit-*)');
   for (let i = 0; i < 60; i++) await viaMw(null);
   ok((await viaMw(null)).status === 429, 'rate limit /mcp: no client IP header → one shared bucket, still limited (never unlimited)');
+  // Layer 2: several isolates on one edge share the Cache API count (live, layer 1 alone let 72 calls through).
+  const fakeCache = () => { const m = new Map(); return { m, match: async u => m.has(u) ? new Response(m.get(u)) : undefined, put: async (u, r) => { m.set(u, await r.text()); } }; };
+  const shared = fakeCache();
+  clock = 6e6; // aligned: 6e6 / 60000 = window 100 exactly
+  const isoA = RL.middleware({ now: () => clock, cache: shared }), isoB = RL.middleware({ now: () => clock, cache: shared });
+  const viaIso = (iso, ip) => iso({ request: new Request('https://x/mcp', { method: 'POST', headers: { 'cf-connecting-ip': ip } }), next: () => M.handle(new Request('https://x/mcp', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) }), {}, stubFetch()) });
+  statuses = [];
+  for (let i = 0; i < 60; i++) statuses.push((await viaIso(i % 2 ? isoA : isoB, '3.3.3.3')).status);
+  ok(statuses.every(s => s === 200) && isoA.limiter.size() === 1 && [...shared.m.values()].join() === '60', 'rate limit /mcp across isolates: 60 calls split over two isolates pass, the shared count reads 60');
+  clock += 15000;
+  h = await viaIso(isoA, '3.3.3.3');
+  ok(h.status === 429 && h.headers.get('retry-after') === '45' && (await h.json()).error.data.status === 429, 'rate limit /mcp across isolates: call 61 → 429 although each isolate saw only 30 (Retry-After = end of the aligned window)');
+  ok((await viaIso(isoB, '4.4.4.4')).status === 200, 'rate limit /mcp across isolates: another IP is not affected');
+  clock += 45000;
+  ok((await viaIso(isoB, '3.3.3.3')).status === 200, 'rate limit /mcp across isolates: the next aligned window passes again');
+  const broken = RL.middleware({ now: () => clock, cache: { match: async () => { throw new Error('cache down'); }, put: async () => {} } });
+  const ce = console.error; console.error = () => {};
+  statuses = [];
+  for (let i = 0; i < 61; i++) statuses.push((await viaIso(broken, '5.5.5.5')).status);
+  console.error = ce;
+  ok(statuses.slice(0, 60).every(s => s === 200) && statuses[60] === 429, 'rate limit /mcp: a cache error falls back to the in-memory limit (still 429 at 61, never unlimited)');
   const big = RL.limiter({ now: () => clock });
   for (let i = 0; i < RL.KEEP + 5; i++) big.rateLimit('k' + i);
   ok(big.size() <= RL.KEEP, 'rate limit: the key store stays bounded (' + big.size() + ' ≤ ' + RL.KEEP + ')');
