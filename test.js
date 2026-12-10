@@ -209,6 +209,35 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
   const bt = await (await post([{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', id: 2, method: 'tools/list' }])).json();
   ok(Array.isArray(bt) && bt.length === 2 && bt[1].result.tools.length === 2, 'MCP batch → array of responses');
 
+  // --- rate limit: every Pages Function goes through functions/_middleware.js → surfaces/ratelimit.js ---
+  const RL = require('./surfaces/ratelimit.js');
+  ok(/^import RL from '\.\.\/surfaces\/ratelimit\.js';$/m.test(read('functions/_middleware.js')) && /^export const onRequest = RL\.middleware\(\);$/m.test(read('functions/_middleware.js')), 'functions/_middleware.js applies the rate limit to every Pages Function');
+  ok(fs.readdirSync(path.join(__dirname, 'functions')).sort().join() === '_middleware.js,mcp.js', 'functions/ holds only the middleware + /mcp (a new endpoint must be added to the rate-limit tests)');
+  let clock = 1e6;
+  const mw = RL.middleware({ now: () => clock });
+  // /mcp through the middleware, exactly as Pages chains it: middleware → ctx.next() → functions/mcp.js → M.handle
+  const viaMw = (ip, init) => mw({ request: new Request('https://x/mcp', Object.assign({ method: 'POST', headers: ip ? { 'cf-connecting-ip': ip } : {}, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) }, init)),
+    next: () => M.handle(new Request('https://x/mcp', { method: (init && init.method) || 'POST', body: (init && init.method) ? undefined : JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) }), {}, stubFetch()) });
+  let statuses = [];
+  for (let i = 0; i < RL.MAX; i++) statuses.push((await viaMw('1.1.1.1')).status);
+  ok(RL.MAX === 60 && RL.WINDOW_MS === 60000 && statuses.every(s => s === 200), 'rate limit /mcp: requests 1..60 in the window pass (200)');
+  h = await viaMw('1.1.1.1');
+  const hb = await h.json();
+  ok(h.status === 429 && hb.error && hb.error.data.status === 429 && hb.error.data.retryAfter === 60 && /Too many requests/.test(hb.error.message) && h.headers.get('retry-after') === '60' && /application\/json/.test(h.headers.get('content-type')) && h.headers.get('access-control-allow-origin') === '*', 'rate limit /mcp: request 61 in the window → 429, JSON body, Retry-After, CORS-open');
+  ok((await viaMw('2.2.2.2')).status === 200, 'rate limit /mcp: another client IP has its own bucket');
+  ok((await viaMw('1.1.1.1', { method: 'OPTIONS' })).status === 204, 'rate limit /mcp: OPTIONS preflight is not counted or blocked');
+  clock += 30000;
+  h = await viaMw('1.1.1.1');
+  ok(h.status === 429 && h.headers.get('retry-after') === '30', 'rate limit /mcp: still 429 mid-window, Retry-After counts down');
+  clock += 30000;
+  h = await viaMw('1.1.1.1');
+  ok(h.status === 200 && h.headers.get('x-ratelimit-limit') === '60' && h.headers.get('x-ratelimit-remaining') === '59', 'rate limit /mcp: a new window opens after 60 s (and passing responses carry x-ratelimit-*)');
+  for (let i = 0; i < 60; i++) await viaMw(null);
+  ok((await viaMw(null)).status === 429, 'rate limit /mcp: no client IP header → one shared bucket, still limited (never unlimited)');
+  const big = RL.limiter({ now: () => clock });
+  for (let i = 0; i < RL.KEEP + 5; i++) big.rateLimit('k' + i);
+  ok(big.size() <= RL.KEEP, 'rate limit: the key store stays bounded (' + big.size() + ' ≤ ' + RL.KEEP + ')');
+
   // --- step 5: private sources on the owner's machine (read-only, offline) -------------
   // The ledger parser (one client, one parser per format)
   const lv = C.parseLedger(LEDGER);
@@ -904,7 +933,8 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
       console.log('waiting for /mcp to serve ' + sha.slice(0, 7) + ' (now ' + (at || 'none') + ') … (' + (i + 1) + ')'); await sleep(15000);
     }
     if (sha) ok(lt.r && lt.r.headers.get('x-opencanon-version') === sha, 'LIVE: /mcp serves this commit (' + (lt.r && lt.r.headers.get('x-opencanon-version')) + ')');
-    ok(lt.r && lt.r.status === 200 && lt.j && JSON.stringify(lt.j.result.tools.map(x => x.name)) === '["read_source","get_product"]', 'LIVE: /mcp tools/list → read_source + get_product (HTTP ' + (lt.r && lt.r.status) + ')');
+    ok(lt.r && lt.r.headers.get('x-ratelimit-limit') === '60' && /^\d+$/.test(lt.r.headers.get('x-ratelimit-remaining') || ''), 'LIVE: deployed /mcp runs behind the rate limit (x-ratelimit-limit ' + (lt.r && lt.r.headers.get('x-ratelimit-limit')) + ')');
+    ok(lt.r && lt.r.status === 200 && lt.j && JSON.stringify(lt.j.result.tools.map(x => x.name)) === '["read_source","get_product"]','LIVE: /mcp tools/list → read_source + get_product (HTTP ' + (lt.r && lt.r.status) + ')');
     const lp = await live({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_product', arguments: { slug: 'opencanon' } } });
     const lps = lp.j && lp.j.result && lp.j.result.structuredContent;
     ok(lps && lp.j.result.isError === false && lps.product.slug === 'opencanon' && lps.url === C.SOURCES.registry.url, 'LIVE: /mcp tools/call get_product opencanon → the live registry entry — ' + JSON.stringify(lps && (lps.error || lps.product.status)));
