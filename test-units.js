@@ -4,6 +4,7 @@
 // target refusals + stale-token refusal + append-without-trailing-newline, shq / gitRoot, check200.
 // 2026-12-08 burn: MCP protocol edges (mcpOne / handle), serveStdio framing + order + batches, propose_capture gating, loadLocal shapes.
 // 2026-12-14 burn: ratelimit units (clientKey, tooMany, sharedHit, layer min, sweep), promote formatters, distill/dedupeKey/enrich.
+// 2026-12-21 burn: strict-parser refusals, journalCheck, the python apply step, inbox review, the capture repo guard.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -336,6 +337,140 @@ const item = (hash, extra) => JSON.stringify(Object.assign({ at: '2026-12-01T00:
   known(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(surr), 'write enrich title cut splits a surrogate pair: an emoji at char 79 leaves a lone high surrogate before "…" (stored in the inbox, shown as �) — slice(0, 79) counts UTF-16 units');
   const pun = W.enrich('see https://a.example/x. and https://b.example/y, then https://c.example/z;').urls;
   known(JSON.stringify(pun) === '["https://a.example/x","https://b.example/y","https://c.example/z"]', 'write enrich urls keep sentence punctuation: "https://a.example/x." stored with the trailing . , ; (got ' + JSON.stringify(pun) + ')');
+
+  // --- 2026-12-21 burn: strict-parser refusals, journalCheck, the gate's python apply step, inbox review, the repo guard ---
+  {
+  const HX = c => 'sha256:' + c.repeat(64);
+  // parsers: each refusal branch that keeps a changed source from reading as a value
+  ok(['parseJournal', 'parseLedger', 'parseInbox', 'parseJournalCards', 'parseFeed'].every(k => [null, undefined, 7, {}].every(v => throwsLike(() => C[k](v), /not text|not an RSS feed/))), 'parsers: a non-string source → throws, never an empty value');
+  const cardOf = (slug, d, extra) => Object.assign({ d, cat: 'infra', tag: 'Infra', slug, tEn: 'Title ' + slug, tZh: '標題', xEn: 'Body', xZh: '內文', img: 'https://a.example/i.png', fit: 'cover', url: 'https://a.example/', lEn: 'Open', lZh: '開啟' }, extra || {});
+  const page = cards => '<script>\nvar ENTRIES = [\n' + cards.map(c => JSON.stringify(c)).join(',\n') + '\n];\nvar after = ["]"];\n</script>\n';
+  const tricky = 'a "quoted ]" and } and a trailing backslash \\';
+  let pc = C.parseJournalCards(page([cardOf('one', '2026-12-01', { xEn: tricky }), cardOf('two', '2026-12-03'), cardOf('three', '2026-12-03')]));
+  ok(pc.count === 3 && pc.latest.slug === 'two' && pc.cats.infra === 3, 'parseJournalCards: brackets, escaped quotes and a trailing backslash inside strings do not end the array; latest = max date, first wins a tie');
+  ok(throwsLike(() => C.parseJournalCards('var ENTRIES = [{"d":"2026-12-01"'), /never closes/) && throwsLike(() => C.parseJournalCards('var ENTRIES = [];'), /ENTRIES is empty/) && throwsLike(() => C.parseJournalCards("var ENTRIES = [{d:'x'}];"), /ENTRIES is not JSON/), 'parseJournalCards: a truncated, empty or non-JSON array → throws');
+  ok(throwsLike(() => C.parseJournalCards(page([cardOf('one', 'soon')])), /one has an unreadable date/) && throwsLike(() => C.parseJournalCards(page([cardOf('one', '2026-12-01'), cardOf('one', '2026-12-02')])), /duplicate slug one/), 'parseJournalCards: unreadable date, repeated slug → throws');
+  const feedItem = (guid, title) => '    <item>\n      <title>' + title + '</title>\n      <guid isPermaLink="false">' + guid + '</guid>\n      <pubDate>Tue, 01 Dec 2026 16:00:00 -0000</pubDate>\n    </item>\n';
+  const feedOf = items => '<rss version="2.0">\n  <channel>\n' + items.join('') + '  </channel>\n</rss>\n';
+  ok(C.parseFeed(feedOf([feedItem('g1', 'A'), feedItem('g2', 'B')])).latest.guid === 'g1' && throwsLike(() => C.parseFeed(feedOf([feedItem('g1', 'A'), feedItem('g1', 'B')])), /duplicate guid g1/), 'parseFeed: first item wins a date tie; a repeated guid → throws');
+  ok(C.parseJournal('## 2026-13-45 — Not a date\n\n## 2026-12-01 — Real\n').count === 1 && throwsLike(() => C.parseJournal('## 2026-13-45 — Not a date\n'), /no dated entries/), 'parseJournal: an impossible date is not an entry; nothing else → throws');
+  const bare = C.inboxItems(JSON.stringify({ at: '2026-12-01T00:00:00Z', hash: HX('a'), text: 'line one\nsecret body', tags: ['x', 7, null] }) + '\n\n');
+  ok(bare.length === 1 && bare[0].title === 'line one' && bare[0].tags.join() === 'x' && !JSON.stringify(bare).includes('secret body'), 'inboxItems: no stored title → first line only; non-string tags dropped; the body never comes back');
+
+  // read(): the source shapes a surface could hand over wrongly
+  const rd = (src, extra) => C.read('p', Object.assign({ sources: { p: src }, readFile: async () => { throw new Error('must not read'); } }, extra || {}));
+  let rx = await rd({ id: 'p', kind: 'file', format: 'ledger' });
+  ok(rx.ok === false && rx.error === 'private source has no path' && rx.url === null, 'read: a private source with no path → a failure value, the file reader is never called');
+  rx = await rd({ id: 'p', kind: 'file', path: '/x', format: 'constructor' });
+  ok(rx.ok === false && /unknown format "constructor"/.test(rx.error), 'read: a format named like a prototype key is unknown, never called');
+  const keepFetch = globalThis.fetch;
+  try { globalThis.fetch = undefined; rx = await C.read('registry'); } finally { globalThis.fetch = keepFetch; }
+  ok(rx.ok === false && rx.error === 'no fetch available' && rx.url === C.SOURCES.registry.url, 'read: a runtime with no fetch → a failure value naming the source');
+
+  // journalCheck: the gate's read-back. Its exit code is all that stands between a half-landed entry and the push.
+  const jd = path.join(dir, 'journal'); fs.mkdirSync(path.join(jd, 'changelog'), { recursive: true });
+  const jp = path.join(jd, 'changelog.html'), fp = path.join(jd, 'changelog', 'feed.xml'), mp = path.join(jd, 'changelog.md');
+  const oldC = cardOf('old', '2026-12-01'), newC = cardOf('new', '2026-12-02', { ref: 'opencanon:' + HX('a') });
+  const faces = cs => { const f = cs.map(P.journalFaces); fs.writeFileSync(jp, page(cs)); fs.writeFileSync(fp, feedOf(f.map(x => x.item))); fs.writeFileSync(mp, '# Journal\n\n' + f.map(x => x.section).join('')); };
+  const jc = (slug, ref) => P.journalCheck(jp, slug || 'new', ref || newC.ref);
+  faces([newC, oldC]);
+  let jr = await jc();
+  ok(jr.ok === true && jr.error === undefined && Object.values(jr.checks).every(Boolean) && JSON.stringify(jr.counts) === '{"cards":2,"feed":2,"md":2}', 'journalCheck: three faces agree, this entry on top, citing the item → ok');
+  jr = await jc('new', 'opencanon:' + HX('b'));
+  ok(jr.ok === false && jr.checks.card === false && jr.checks.feed && jr.checks.md, 'journalCheck: the card cites another item → not ok');
+  ok((await jc('old')).ok === false && (await jc('missing')).ok === false, 'journalCheck: an entry that is not on top, or not there → not ok (no throw)');
+  fs.writeFileSync(fp, feedOf([P.journalFaces(oldC).item]));
+  jr = await jc();
+  ok(jr.ok === false && jr.checks.counts === false && jr.checks.feed === false && jr.checks.card && jr.checks.md, 'journalCheck: the entry missing from the feed only → not ok, and the check that failed is named');
+  faces([newC, oldC]); fs.writeFileSync(mp, fs.readFileSync(mp, 'utf8').replace('Title new\n', 'Retitled\n'));
+  jr = await jc();
+  ok(jr.ok === false && jr.checks.md === false && jr.checks.counts && jr.checks.feed, 'journalCheck: same counts but the md title drifted → not ok');
+  faces([newC, oldC]); fs.writeFileSync(fp, fs.readFileSync(fp, 'utf8').replace('dawn-changelog-2026-12-02-new', 'dawn-changelog-2026-12-02-other'));
+  jr = await jc();
+  ok(jr.ok === false && jr.checks.feed === false && jr.checks.counts && jr.checks.md && jr.checks.card, 'journalCheck: same counts but the feed guid drifted → not ok');
+  fs.rmSync(fp); fs.writeFileSync(mp, 'nothing dated\n');
+  jr = await jc();
+  ok(jr.ok === false && /feed: ENOENT/.test(jr.error) && /md: journal: no dated entries/.test(jr.error) && !jr.checks, 'journalCheck: unreadable faces → not ok, every broken one named');
+
+  // APPLY_PY: the script the owner runs in the target repo. Later file refused → the earlier ones stay untouched.
+  const pyRun = (ops, ref) => spawnSync('python3', ['-c', P.APPLY_PY, Buffer.from(JSON.stringify({ ref: ref || newC.ref, ops })).toString('base64')], { cwd: jd, encoding: 'utf8' });
+  if (spawnSync('python3', ['--version']).status === 0) {
+    const w = (n, s) => fs.writeFileSync(path.join(jd, n), s), g = n => fs.readFileSync(path.join(jd, n), 'utf8');
+    const ops = [{ file: 'a.txt', where: 'after', anchor: 'TOP\r\n', text: '長 😀\r\n' }, { file: 'b.txt', where: 'before', anchor: 'OLD', text: 'NEW ' }];
+    w('a.txt', 'TOP\r\nrest\r\nTOP\r\n'); w('b.txt', 'moved');
+    let pr = pyRun(ops);
+    ok(pr.status !== 0 && /anchor moved in b\.txt - nothing written/.test(pr.stderr) && g('a.txt') === 'TOP\r\nrest\r\nTOP\r\n' && g('b.txt') === 'moved', 'apply step: the second file\'s anchor moved → exit != 0 and the first file is untouched (no partial entry)');
+    w('b.txt', 'OLD cites ' + newC.ref);
+    pr = pyRun(ops);
+    ok(pr.status !== 0 && /already cites .* in b\.txt/.test(pr.stderr) && g('a.txt') === 'TOP\r\nrest\r\nTOP\r\n', 'apply step: only the second file already cites the item → refused, the first file is untouched');
+    w('b.txt', 'x OLD OLD');
+    pr = pyRun(ops);
+    ok(pr.status === 0 && g('a.txt') === 'TOP\r\n長 😀\r\nrest\r\nTOP\r\n' && g('b.txt') === 'x NEW OLD OLD', 'apply step: inserts at the FIRST anchor only; CRLF and non-ASCII text kept byte for byte');
+  } else console.log('skip: no python3 — apply step not run');
+
+  // promote: the refusals no run in test.js reaches
+  const pdir = path.join(dir, 'prepo'); fs.mkdirSync(path.join(pdir, '.git'), { recursive: true });
+  const put = (n, s) => { const p = path.join(pdir, n); fs.writeFileSync(p, s); return p; };
+  const srcOf = (id, p, format, capture) => ({ id, kind: 'file', path: p, url: 'file://' + p, format, owner: null, capture: !!capture });
+  const ev = (rule_id, note) => JSON.stringify({ ts: '2026-12-01T00:00:00Z', rule_id, event: 'stated', note });
+  const boxP = path.join(dir, 'review-inbox.jsonl');
+  const T0 = '2026-12-05T00:00:00Z';
+  fs.writeFileSync(boxP, [['a', T0], ['b', T0], ['c', '2026-12-06T00:00:00Z']].map(([c, at]) => JSON.stringify({ at, hash: HX(c), title: 'Item ' + c, text: 'Item ' + c })).join('\n') + '\n');
+  const pl = { config: 'cfg', error: null, sources: { box: srcOf('box', boxP, 'inbox'), led: srcOf('led', put('led.jsonl', ev('r1', 'x') + '\n'), 'ledger') } };
+  const po = extra => Object.assign({ local: pl, opts: L.localOpts(pl) }, extra);
+  let p1 = await P.promote('box', HX('a'), po({}));
+  ok(p1.ok === false && p1.to === null && /--to <canon-id>/.test(p1.error), 'promote: no target → refused, never a default target');
+  p1 = await P.promote('box', HX('a'), po({ to: 'led', scope: '  ' }));
+  ok(p1.ok === false && p1.error === '--scope is empty', 'promote ledger: a blank --scope → refused');
+  p1 = await P.promote('box', HX('a'), po({ to: 'led' }));
+  const app = p1.ok && p1.gate.steps[1].cmd;
+  ok(p1.ok && app.startsWith("printf '%s\\n' "), 'promote ledger: target ends in a newline → plain append');
+  put('led.jsonl', ev('r1', 'x'));
+  p1 = await P.promote('box', HX('a'), po({ to: 'led' }));
+  const sh = p1.ok ? spawnSync('/bin/sh', ['-c', p1.gate.steps[1].cmd], { cwd: pdir, encoding: 'utf8' }) : { status: -1 };
+  ok(sh.status === 0 && C.parseLedger(fs.readFileSync(path.join(pdir, 'led.jsonl'), 'utf8')).count === 2, 'promote ledger: target with no final newline → the printed append, run for real, still gives two parseable events');
+
+  // inbox review
+  const Inb = require('./surfaces/inbox.js');
+  let rv = await Inb.review('box', po({}));
+  ok(rv.ok && rv.items.map(i => i.title.slice(-1)).join('') === 'cba' && rv.items.every(i => !('n' in i)), 'inbox review: newest first; equal timestamps → the later line first');
+  ok(rv.ok && rv.items.filter(i => !i.unpromoted).map(i => i.title).join() === 'Item a' && rv.targets[0].cites === 1, 'inbox review: the item just landed in the ledger reads as promoted, the others do not');
+  const noT = { config: 'cfg', error: null, sources: { box: pl.sources.box } };
+  rv = await Inb.review('box', { local: noT, opts: L.localOpts(noT) });
+  ok(rv.ok && rv.targets.length === 0 && rv.items.every(i => i.unpromoted) && /no registered target/.test(rv.note), 'inbox review: no registered target → all unpromoted, and the note says why');
+  put('led.jsonl', '{broken\n');
+  rv = await Inb.review('box', po({}));
+  ok(rv.ok === false && /cannot read "led"/.test(rv.error) && !rv.items, 'inbox review: a broken target fails the review — never shown as "unpromoted"');
+
+  // CLI: a broken private config
+  const badCfg = path.join(dir, 'broken.json'); fs.writeFileSync(badCfg, '{');
+  const cs = spawnSync(process.execPath, [path.join(__dirname, 'bin/opencanon.js'), 'sources'], { encoding: 'utf8', env: Object.assign({}, process.env, { OPENCANON_CONFIG: badCfg }) });
+  ok(cs.status === 1 && /not JSON/.test(cs.stderr) && JSON.parse(cs.stdout).map(s => s.id).join() === Object.keys(C.SOURCES).join(), 'CLI sources: broken private config → public ones listed, the error on stderr, exit 1');
+
+  // the repo guard ("OpenCanon never writes a repo's files")
+  const capOf = async (p, text) => {
+    const loc = { config: 'cfg', error: null, sources: { cap: srcOf('cap', p, 'inbox', true) } }, o = { local: loc, opts: L.localOpts(loc) };
+    const dry = await W.capture('cap', text, o);
+    return dry.ok ? W.capture('cap', text, Object.assign({ apply: dry.approve }, o)) : dry;
+  };
+  const inRepo = put('inrepo.jsonl', '');
+  let gr = await capOf(inRepo, 'direct');
+  ok(gr.ok === false && /inside the git repository/.test(gr.error) && fs.readFileSync(inRepo, 'utf8') === '', 'capture: a target inside a git repo → refused, file unchanged');
+  const fl = path.join(dir, 'file-link.jsonl'); fs.symlinkSync(inRepo, fl);
+  fs.mkdirSync(path.join(pdir, 'sub')); fs.writeFileSync(path.join(pdir, 'sub', 'i.jsonl'), '');
+  const dl = path.join(dir, 'dir-link'); fs.symlinkSync(path.join(pdir, 'sub'), dl);
+  await capOf(fl, 'via file link'); await capOf(path.join(dl, 'i.jsonl'), 'via dir link');
+  known(fs.readFileSync(inRepo, 'utf8') === '' && fs.readFileSync(path.join(pdir, 'sub', 'i.jsonl'), 'utf8') === '', 'write targetOf repo guard is bypassed by a symlink: a capture target that is (or sits under) a symlink into a git repo is written — gitRoot walks the unresolved path');
+
+  const cited = C.ledgerIndex(ev('r1', 'Owner capture (opencanon:' + HX('a') + '): 「follow-up to opencanon:' + HX('b') + '」')).refs;
+  known(cited.length === 1 && cited[0] === HX('a'), 'canon ledgerIndex counts a citation quoted inside the captured text: promoting an item that mentions opencanon:<other hash> marks the other item "already-promoted", so it can never be promoted');
+  const tagN = C.parseInbox(JSON.stringify({ at: T0, hash: HX('a'), text: 'x', tags: ['constructor'] })).tags.constructor;
+  known(tagN === 1, 'canon parseInbox/parseLedger tally on a plain {}: a tag or event named "constructor" gets the count ' + JSON.stringify(String(tagN)));
+  let regErr = null; try { C.parseRegistry({ statuses: { live: 'x' }, products: [{ slug: 'constructor', name: 'n', status: 'live', url: 'https://a.example/', descEn: 'e', descZh: 'z' }] }); } catch (e) { regErr = e.message; }
+  known(regErr === null, 'canon parseRegistry (same in parseJournalCards, parseFeed): one slug named "constructor" fails the whole source: ' + regErr);
+  const dash = await W.propose('cap', '-', (() => { const loc = { config: 'cfg', error: null, sources: { cap: srcOf('cap', path.join(dir, 'absent.jsonl'), 'inbox', true) } }; return { local: loc, opts: L.localOpts(loc) }; })());
+  known(dash.ok === false || !/ '-'$/.test(dash.owner), 'write propose: text "-" gives the owner line "' + dash.owner + '", which reads stdin instead of capturing "-"');
+  }
 
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(passed + ' passed, ' + failed + ' failed');
