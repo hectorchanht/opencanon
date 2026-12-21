@@ -3,6 +3,7 @@
 // Added by the 2026-12-07 coverage burn: inboxEntry / ledgerIndex (the promote lookups), the capture gate's
 // target refusals + stale-token refusal + append-without-trailing-newline, shq / gitRoot, check200.
 // 2026-12-08 burn: MCP protocol edges (mcpOne / handle), serveStdio framing + order + batches, propose_capture gating, loadLocal shapes.
+// 2026-12-14 burn: ratelimit units (clientKey, tooMany, sharedHit, layer min, sweep), promote formatters, distill/dedupeKey/enrich.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -229,6 +230,112 @@ const item = (hash, extra) => JSON.stringify(Object.assign({ at: '2026-12-01T00:
   lr = L.loadLocal({ HOME: dir, OPENCANON_CONFIG: cf });
   ok(lr.error === null && Object.keys(lr.sources).sort().join() === 'a,constructor', 'loadLocal: an id named like a prototype key is just an id (no collision with SOURCES)');
   ok(L.localOpts({ sources: { a: 1 } }, { timeoutMs: 5 }).timeoutMs === 5 && typeof L.localOpts({ sources: {} }).readFile === 'function', 'localOpts: carries the file reader and merges extra opts');
+
+  // --- 2026-12-14 burn: rate-limit units, promote formatters, capture enrich/distill ---------------
+  // Known bugs are asserted as they should be but reported, not counted as failures (product code is not
+  // changed by a coverage burn). When one is fixed, its line flips to "FIXED" — then move it into ok().
+  const known = (cond, name) => console.log((cond ? 'FIXED (move into ok): ' : 'KNOWN BUG: ') + name);
+  const RL = require('./surfaces/ratelimit.js');
+  const rq = h => new Request('https://x/mcp', { method: 'POST', headers: h || {} });
+  ok(RL.clientKey(rq({ 'cf-connecting-ip': '1.1.1.1', 'x-real-ip': '2.2.2.2' })) === '1.1.1.1' && RL.clientKey(rq({ 'x-real-ip': '2.2.2.2' })) === '2.2.2.2' && RL.clientKey(rq()) === 'anon', 'ratelimit clientKey: cf-connecting-ip, then x-real-ip, then one shared "anon" bucket');
+  let tm = RL.tooMany({ retryAfter: 7 }, 60, 60000), tmb = await tm.json();
+  ok(tm.status === 429 && tm.headers.get('retry-after') === '7' && tm.headers.get('cache-control') === 'no-store' && tm.headers.get('x-ratelimit-remaining') === '0' && /retry-after/.test(tm.headers.get('access-control-expose-headers')) &&
+    tmb.jsonrpc === '2.0' && tmb.id === null && tmb.error.code === -32029 && tmb.error.data.limit === 60 && tmb.error.data.windowSeconds === 60 && /Retry after 7 s/.test(tmb.error.message), 'ratelimit tooMany: 429, JSON-RPC error body (code -32029, limit, window), no-store, Retry-After exposed to browsers');
+  // sharedHit: one Cache API key per client per aligned window, TTL = the seconds left in that window.
+  const store = new Map(), puts = [];
+  const sc = { match: async u => store.has(u) ? new Response(store.get(u)) : undefined, put: async (u, r) => { puts.push([u, r.headers.get('cache-control')]); store.set(u, await r.text()); } };
+  let sh = await RL.sharedHit(sc, rq(), '::1', 60000, 6e6 + 15000);
+  ok(sh.count === 1 && sh.retryAfter === 45 && puts[0][0] === 'https://x/__ratelimit/%3A%3A1/100' && puts[0][1] === 'max-age=45', 'ratelimit sharedHit: key URL-encodes the client (IPv6), names the aligned window, TTL = seconds left (45)');
+  sh = await RL.sharedHit(sc, rq(), '::1', 60000, 6e6 + 59999);
+  ok(sh.count === 2 && sh.retryAfter === 1 && puts[1][1] === 'max-age=1', 'ratelimit sharedHit: counts up in the same window; last ms → retryAfter / TTL floor at 1 s');
+  ok((await RL.sharedHit(sc, rq(), '::1', 60000, 6e6 + 60000)).count === 1, 'ratelimit sharedHit: the next aligned window starts again at 1');
+  store.set('https://x/__ratelimit/junk/100', 'not a number');
+  ok((await RL.sharedHit(sc, rq(), 'junk', 60000, 6e6)).count === 1, 'ratelimit sharedHit: an unreadable cached count reads as 0 (no NaN, no crash)');
+  // middleware: remaining is the lower of the two layers; a failing put still falls back to memory.
+  const seeded = new Map([['https://x/__ratelimit/9.9.9.9/100', '50']]);
+  const seededCache = { match: async u => seeded.has(u) ? new Response(seeded.get(u)) : undefined, put: async (u, r) => { seeded.set(u, await r.text()); } };
+  const okNext = () => new Response('ok');
+  let mres = await RL.middleware({ now: () => 6e6, cache: seededCache })({ request: rq({ 'cf-connecting-ip': '9.9.9.9' }), next: okNext });
+  ok(mres.status === 200 && mres.headers.get('x-ratelimit-remaining') === '9', 'ratelimit middleware: x-ratelimit-remaining = the lower of in-memory (59) and shared (60-51=9)');
+  const putFails = RL.middleware({ now: () => 6e6, cache: { match: async () => undefined, put: async () => { throw new Error('put down'); } } });
+  const ce2 = console.error; console.error = () => {};
+  const pst = [];
+  for (let i = 0; i < 61; i++) pst.push((await putFails({ request: rq({ 'cf-connecting-ip': '8.8.8.8' }), next: okNext })).status);
+  console.error = ce2;
+  ok(pst.slice(0, 60).every(s => s === 200) && pst[60] === 429, 'ratelimit middleware: a failing cache.put falls back to the in-memory limit (429 at 61)');
+  mres = await RL.middleware({ now: () => 6e6, cache: null })({ request: rq(), next: okNext });
+  ok(mres.status === 200 && mres.headers.get('x-ratelimit-remaining') === '59', 'ratelimit middleware: cache: null → in-memory only, no shared lookup');
+  mres = await RL.middleware({ now: () => 6e6, cache: null })({ request: rq(), next: () => Response.redirect('https://x/elsewhere', 302) });
+  ok(mres.status === 302 && mres.headers.get('x-ratelimit-limit') === null, 'ratelimit middleware: a response with immutable headers passes through unchanged (no crash)');
+  // limiter: exact window edge and the bounded store's sweep.
+  let lt = 0;
+  const lim = RL.limiter({ now: () => lt, max: 2, windowMs: 1000 });
+  lim.rateLimit('a'); lim.rateLimit('a');
+  const third = lim.rateLimit('a'); lt = 999; const atEdge = lim.rateLimit('a'); lt = 1000; const fresh = lim.rateLimit('a');
+  ok(!third.ok && third.retryAfter === 1 && !atEdge.ok && fresh.ok && fresh.remaining === 1, 'ratelimit limiter: custom max/window; refused until exactly windowMs, then a fresh window');
+  let st = 0;
+  const sweep = RL.limiter({ now: () => st });
+  for (let i = 0; i < RL.KEEP - 1; i++) sweep.rateLimit('old' + i);
+  st = 30000; sweep.rateLimit('live');
+  st = 60000; sweep.rateLimit('new');
+  ok(sweep.size() === 2, 'ratelimit limiter: a full store sweeps only expired windows (keeps the live one, adds the new) — size ' + sweep.size());
+  for (let i = 0; i < 60; i++) sweep.rateLimit('live');
+  ok(!sweep.rateLimit('live').ok, 'ratelimit limiter: the client kept by the sweep keeps its count (still refused)');
+
+  // promote formatters: ledger time, rule_id slug, ledger line, feed date, the three journal faces.
+  for (const [iso, tz, want] of [
+    ['2026-12-07T18:00:00Z', 'America/Edmonton', '2026-12-07T11:00:00-07:00'],
+    ['2026-07-01T12:00:00Z', 'America/Edmonton', '2026-07-01T06:00:00-06:00'],
+    ['2026-03-08T08:59:59Z', 'America/Edmonton', '2026-03-08T01:59:59-07:00'],
+    ['2026-03-08T09:00:00Z', 'America/Edmonton', '2026-03-08T03:00:00-06:00'],
+    ['2026-11-01T07:59:59Z', 'America/Edmonton', '2026-11-01T01:59:59-06:00'],
+    ['2026-11-01T08:00:00Z', 'America/Edmonton', '2026-11-01T01:00:00-07:00'],
+    ['2026-12-07T18:00:00.999Z', 'America/Edmonton', '2026-12-07T11:00:00-07:00'],
+    ['2026-12-07T18:00:00Z', 'Asia/Kolkata', '2026-12-07T23:30:00+05:30'],
+    ['2026-12-07T18:00:00Z', 'America/St_Johns', '2026-12-07T14:30:00-03:30'],
+    ['2026-12-07T18:00:00Z', 'UTC', '2026-12-07T18:00:00+00:00'],
+    ['2026-12-31T23:30:00Z', 'Asia/Hong_Kong', '2027-01-01T07:30:00+08:00']]) {
+    ok(P.zonedIso(iso, tz) === want, 'promote zonedIso ' + iso + ' ' + tz + ' → ' + want + ' (got ' + P.zonedIso(iso, tz) + ')');
+  }
+  ok(throwsLike(() => P.zonedIso('not a time', 'UTC'), /unreadable time/), 'promote zonedIso: an unreadable time throws (never a guessed ts)');
+  const RID = /^[a-z0-9][a-z0-9-]*[a-z0-9]$/;
+  ok(P.slug('Fix https://X.com/a #Tag the THING') === 'fix-the-thing' && P.slug('Café Déjà vu!') === 'cafe-deja-vu' && P.slug('  --Seams   fail_loudly--  ') === 'seams-fail-loudly', 'promote slug: lowercase kebab, links and #tags dropped, accents folded, punctuation collapsed');
+  const longS = P.slug('word '.repeat(30));
+  ok(longS.length <= 60 && RID.test(longS) && P.slug('a'.repeat(70)) === 'a'.repeat(60), 'promote slug: ≤ 60 chars, cut on a word boundary, never a trailing hyphen; one long word is cut at 60');
+  ok(P.slug('正史腦') === '' && P.slug('#only #tags') === '', 'promote slug: a title with no latin letters or digits → "" (promote then refuses and asks for --slug / rule id)');
+  ok(P.ledgerLine({ ts: 't', rule_id: 'r', note: '正史 "q"\n' }) === '{"ts": "t", "rule_id": "r", "note": "正史 \\"q\\"\\n"}', 'promote ledgerLine: Python json.dumps layout (", " / ": "), key order kept, non-ASCII kept raw, quotes and newlines escaped');
+  { const py = spawnSync('python3', ['-c', 'import json,sys; print(json.dumps(json.loads(sys.stdin.read()), ensure_ascii=False))'], { input: JSON.stringify({ ts: '2026-12-07T11:00:00-07:00', note: 'tab\there 正史 \u001f "q" \\ end' }), encoding: 'utf8' });
+    if (py.status === 0) ok(py.stdout.trim() === P.ledgerLine({ ts: '2026-12-07T11:00:00-07:00', note: 'tab\there 正史 \u001f "q" \\ end' }), 'promote ledgerLine == Python json.dumps(ensure_ascii=False) byte for byte (control chars, backslash, CJK)');
+    else console.log('skip: python3 not available for the ledgerLine parity check'); }
+  ok(P.feedDate('2026-12-14') === 'Mon, 14 Dec 2026 16:00:00 -0000' && P.feedDate('2024-02-29') === 'Thu, 29 Feb 2024 16:00:00 -0000' && P.feedDate('2027-01-01') === 'Fri, 01 Jan 2027 16:00:00 -0000', 'promote feedDate: RFC 822 day/month names, zero-padded day, 16:00:00 -0000');
+  const jf = P.journalFaces({ d: '2026-12-14', slug: 'a-b', tag: 'Ship  extra', tEn: 'Fish & <chips>', xEn: 'x > y & z', url: 'https://e.example/?a=1&b=2', img: 'https://e.example/i.png', lEn: 'Read' });
+  ok(/<title>Ship: Fish &amp; &lt;chips&gt;<\/title>/.test(jf.item) && /<link>https:\/\/e\.example\/\?a=1&amp;b=2<\/link>/.test(jf.item) && /<description>x &gt; y &amp; z<\/description>/.test(jf.item) &&
+    /<guid isPermaLink="false">dawn-changelog-2026-12-14-a-b<\/guid>/.test(jf.item) && /<pubDate>Mon, 14 Dec 2026 16:00:00 -0000<\/pubDate>/.test(jf.item), 'promote journalFaces item: XML-escaped title/link/description, title = first tag word + headline, guid + pubDate');
+  ok(jf.card.startsWith(' {\n  "d": "2026-12-14",') && jf.card.endsWith('\n },\n') && JSON.parse(jf.card.trim().replace(/,$/, '')).tEn === 'Fish & <chips>', 'promote journalFaces card: indent-1 JSON inside the array, trailing comma, values raw (JSON, not XML)');
+  ok(jf.section === '## 2026-12-14 — Fish & <chips>\n\n![Fish & <chips>](https://e.example/i.png)\n\nx > y & z\n\n[Read](https://e.example/?a=1&b=2)\n\n', 'promote journalFaces section: the markdown face (heading, image, body, link)');
+  // inboxOf / readRaw: the promote source lookups.
+  const loc = { config: '/cfg.json', error: null, sources: { box: { format: 'inbox', path: '/b' }, led: { format: 'ledger', path: '/l' } } };
+  ok(P.inboxOf('box', loc) === loc.sources.box && throwsLike(() => P.inboxOf('journal', loc), /public source, not an inbox/) && throwsLike(() => P.inboxOf('nope', loc), /no inbox "nope" — register one in \/cfg\.json/) &&
+    throwsLike(() => P.inboxOf('led', loc), /not an inbox \(format ledger\)/) && throwsLike(() => P.inboxOf('box', Object.assign({}, loc, { error: 'config broken' })), /^config broken$/) && throwsLike(() => P.inboxOf('constructor', loc), /no inbox "constructor"/),
+    'promote inboxOf: an inbox → its source; public id, unknown id, wrong format, broken config, prototype key → each refused with why');
+  const rawSrc = { box: { id: 'box', kind: 'file', path: '/b', url: 'file:///b', format: 'inbox' } };
+  ok(await P.readRaw('box', { sources: rawSrc, readFile: async () => INBOX }) === INBOX, 'promote readRaw: returns the raw text the client just validated');
+  let rr = null; try { await P.readRaw('box', { sources: rawSrc, readFile: async () => '{oops\n' }); } catch (e) { rr = e.message; }
+  ok(/^cannot read "box": /.test(rr || ''), 'promote readRaw: a source the client rejects → throws (never hands back unvalidated text): ' + rr);
+
+  // capture pipeline units: distill / dedupeKey / enrich (the hash an item is cited by forever).
+  ok(W.distill('  a  \r\nb\t\r\n\r\n\r\n\r\n c \n') === 'a\nb\n\n c' && W.distill(' \n  \t\n x') === 'x', 'write distill: CRLF/CR → LF, trailing spaces cut, 3+ newlines → one blank line, trimmed; inner indent kept');
+  ok(throwsLike(() => W.distill(' \n\t '), /empty after distilling/) && throwsLike(() => W.distill(null), /nothing to capture/) && throwsLike(() => W.distill('x'.repeat(W.MAX_CHARS + 1)), /capture too long: 8001 chars/) && W.distill('x'.repeat(W.MAX_CHARS)).length === W.MAX_CHARS, 'write distill: empty, non-string and > MAX_CHARS refused; exactly MAX_CHARS passes');
+  ok(W.dedupeKey('Hello   World\n') === W.dedupeKey('hello world') && W.dedupeKey('hello world') !== W.dedupeKey('world hello') && /^sha256:[0-9a-f]{64}$/.test(W.dedupeKey('x')), 'write dedupeKey: case and whitespace ignored, word order counts, sha256:<64 hex>');
+  ok(W.dedupeKey('hello world') === 'sha256:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9', 'write dedupeKey: pinned value (a change re-keys every stored inbox item and breaks every opencanon: citation)');
+  const en = W.enrich('First line #Canon #canon #dawn-ai #長期\nsee https://a.example/x (and [https://b.example/y]) "https://c.example/z" #2026');
+  ok(en.title === 'First line #Canon #canon #dawn-ai #長期' && JSON.stringify(en.tags) === '["canon","dawn-ai","長期","2026"]' && JSON.stringify(en.urls) === '["https://a.example/x","https://b.example/y","https://c.example/z"]' && en.via === 'opencanon-cli' && en.hash === W.dedupeKey(en.text),
+    'write enrich: title = first line; tags lowercased, deduped, unicode + digits; urls stop at ) ] " ; hash = dedupeKey');
+  ok(W.enrich('a'.repeat(81)).title === 'a'.repeat(79) + '…' && W.enrich('a'.repeat(80)).title === 'a'.repeat(80) && W.enrich('C# is not #a-tag? x#no').tags.join() === 'a-tag', 'write enrich: title cut to 79 + … only above 80 chars; "#" must start a word to be a tag');
+  const surr = W.enrich('a'.repeat(78) + '😀 tail').title;
+  known(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(surr), 'write enrich title cut splits a surrogate pair: an emoji at char 79 leaves a lone high surrogate before "…" (stored in the inbox, shown as �) — slice(0, 79) counts UTF-16 units');
+  const pun = W.enrich('see https://a.example/x. and https://b.example/y, then https://c.example/z;').urls;
+  known(JSON.stringify(pun) === '["https://a.example/x","https://b.example/y","https://c.example/z"]', 'write enrich urls keep sentence punctuation: "https://a.example/x." stored with the trailing . , ; (got ' + JSON.stringify(pun) + ')');
 
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(passed + ' passed, ' + failed + ' failed');
