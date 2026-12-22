@@ -5,6 +5,7 @@
 // 2026-12-08 burn: MCP protocol edges (mcpOne / handle), serveStdio framing + order + batches, propose_capture gating, loadLocal shapes.
 // 2026-12-14 burn: ratelimit units (clientKey, tooMany, sharedHit, layer min, sweep), promote formatters, distill/dedupeKey/enrich.
 // 2026-12-21 burn: strict-parser refusals, journalCheck, the python apply step, inbox review, the capture repo guard.
+// 2026-12-21 second burn: scripts/dawn-chrome.mjs run offline (stubbed fetch), the journal prepare refusals.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -470,6 +471,78 @@ const item = (hash, extra) => JSON.stringify(Object.assign({ at: '2026-12-01T00:
   known(regErr === null, 'canon parseRegistry (same in parseJournalCards, parseFeed): one slug named "constructor" fails the whole source: ' + regErr);
   const dash = await W.propose('cap', '-', (() => { const loc = { config: 'cfg', error: null, sources: { cap: srcOf('cap', path.join(dir, 'absent.jsonl'), 'inbox', true) } }; return { local: loc, opts: L.localOpts(loc) }; })());
   known(dash.ok === false || !/ '-'$/.test(dash.owner), 'write propose: text "-" gives the owner line "' + dash.owner + '", which reads stdin instead of capturing "-"');
+  }
+
+  // --- 2026-12-21 second burn: scripts/dawn-chrome.mjs (a CI gate) offline, and the journal prepare refusals ---
+  {
+  // The gate must never pass silently. The real script runs in a scratch repo; only its fetch is stubbed.
+  const chromeRepo = name => { const d = path.join(dir, name); fs.mkdirSync(path.join(d, 'scripts'), { recursive: true }); fs.copyFileSync(path.join(__dirname, 'scripts/dawn-chrome.mjs'), path.join(d, 'scripts/dawn-chrome.mjs')); return d; };
+  const cstub = path.join(dir, 'chrome-stub.cjs'), ctmp = path.join(dir, 'chrome-tmp'); fs.mkdirSync(ctmp);
+  fs.writeFileSync(cstub, 'if (process.env.CH_MODE) globalThis.fetch = async u => { if (process.env.CH_MODE === "throw") throw new Error("offline");' +
+    ' const s = Number(process.env.CH_MODE); return { ok: s === 200, status: s, text: async () => process.env.CH_BODY.replace("@URL", String(u)) }; };\n');
+  const chrome = (repo, body, args, mode) => spawnSync(process.execPath, ['--require', cstub, path.join(repo, 'scripts/dawn-chrome.mjs')].concat(args || []),
+    { encoding: 'utf8', cwd: dir, timeout: 20000, env: Object.assign({}, process.env, { CH_MODE: mode || '200', CH_BODY: body, TMPDIR: ctmp }) });
+  const says = (line, code) => 'delete process.env.CH_MODE; console.log("@URL"); console.log("ARGS " + JSON.stringify(process.argv.slice(2))); console.log(' + JSON.stringify(line) + '); process.exitCode = ' + (code || 0) + ';';
+  const crepo = chromeRepo('chrome'), real = fs.realpathSync(crepo);
+  const argsOf = r => { const m = /^ARGS (.*)$/m.exec(r.stdout); return m ? JSON.parse(m[1]) : []; };
+  let cr = chrome(crepo, says('dawn-chrome: OK'));
+  ok(cr.status === 0 && argsOf(cr)[0] === 'check' && fs.realpathSync(argsOf(cr)[1]) === real && cr.stdout.includes('https://dawnstudio.app/lib/dawn-chrome/v1/dawn-chrome.mjs'), 'dawn-chrome: no argument → fetches the shared component and runs `check` on this repo (not the cwd), exit 0');
+  cr = chrome(crepo, says('synced'), ['sync']);
+  ok(cr.status === 0 && argsOf(cr)[0] === 'sync', 'dawn-chrome sync: the command is passed on, exit 0');
+  cr = chrome(crepo, 'console.error("header drifted"); process.exitCode = 3;');
+  ok(cr.status === 3 && /header drifted/.test(cr.stderr), 'dawn-chrome check: the component fails → its exit code and stderr come through');
+  cr = chrome(crepo, 'export const nothing = 1;');
+  ok(cr.status === 1 && /component did not run/.test(cr.stderr), 'dawn-chrome check: the component exits 0 without saying OK → exit 1, never a silent pass');
+  cr = chrome(crepo, '<!doctype html><title>moved</title>');
+  ok(cr.status !== 0 && cr.status !== null, 'dawn-chrome check: the URL serves an HTML page with 200 → fails');
+  cr = chrome(crepo, 'process.kill(process.pid, "SIGKILL");');
+  ok(cr.status === 1, 'dawn-chrome check: the component is killed by a signal → exit 1 (no exit code is not 0)');
+  cr = chrome(crepo, '', ['check'], '404');
+  ok(cr.status === 1 && /cannot fetch .*HTTP 404/.test(cr.stderr), 'dawn-chrome check: the component URL answers 404 → exit 1, the URL and status named');
+  ok(chrome(crepo, '', ['check'], 'throw').status === 1, 'dawn-chrome check: no network → exit 1');
+  ok(fs.readdirSync(ctmp).filter(n => /^dawn-chrome-/.test(n)).length === 0, 'dawn-chrome: the fetched component is removed from the temp dir after every run');
+  const spaced = chromeRepo('chrome with space');
+  cr = chrome(spaced, says('dawn-chrome: OK'));
+  known(argsOf(cr)[1] === fs.realpathSync(spaced), 'scripts/dawn-chrome.mjs passes a URL-encoded repo path when the checkout path has a space or non-ASCII character: ' + JSON.stringify(path.basename(argsOf(cr)[1] || '')));
+
+  // promote --to a journal: what prepare refuses before anything is offered
+  const HJ = 'sha256:' + 'e'.repeat(64), HK = 'sha256:' + 'f'.repeat(64);
+  const jr2 = path.join(dir, 'jrepo'); fs.mkdirSync(path.join(jr2, '.git'), { recursive: true }); fs.mkdirSync(path.join(jr2, 'changelog'));
+  const old = { d: '2026-01-10', cat: 'infra', tag: 'Infra', slug: 'old', tEn: 'Old entry', tZh: '舊', xEn: 'Body', xZh: '內文', img: 'https://a.example/i.png', fit: 'cover', url: 'https://a.example/', lEn: 'Open', lZh: '開啟' };
+  const of = P.journalFaces(old);
+  const F = { html: path.join(jr2, 'changelog.html'), feed: path.join(jr2, 'changelog', 'feed.xml'), md: path.join(jr2, 'changelog.md') };
+  const good = { html: '<script>\nvar ENTRIES = [\n' + of.card.replace(/,\n$/, '\n') + '];\n</script>\n', feed: '<rss version="2.0">\n  <channel>\n' + of.item + '  </channel>\n</rss>\n', md: '# Journal\n\n' + of.section };
+  const lay = over => { const g = Object.assign({}, good, over || {}); Object.keys(F).forEach(k => fs.writeFileSync(F[k], g[k])); };
+  const jbox = path.join(dir, 'jbox.jsonl');
+  fs.writeFileSync(jbox, [[HJ, 'A new entry\nThe body.'], [HK, '新功能\nThe body.']].map(([hash, text]) => JSON.stringify({ at: '2026-01-20T18:00:00Z', hash, title: text.split('\n')[0], text })).join('\n') + '\n');
+  const fsrc = (id, p, format) => ({ id, kind: 'file', path: p, url: 'file://' + p, format, owner: null, capture: false });
+  const jl = { config: 'cfg', error: null, sources: { box: fsrc('box', jbox, 'inbox'), jou: fsrc('jou', F.html, 'journal-cards') } };
+  let fetched = 0;
+  const img200 = async () => { fetched++; return { status: 200, headers: { get: () => 'image/png' } }; };
+  const flags = { cat: 'infra', tag: 'Infra', tZh: '新條目', xZh: '內文', img: 'https://a.example/n.png', fit: 'cover', url: 'https://a.example/n', lEn: 'Open', lZh: '開啟' };
+  const prep = (extra, hash) => P.promote('box', hash || HJ, { local: jl, to: 'jou', fields: Object.assign({}, flags, extra || {}), opts: Object.assign({}, L.localOpts(jl), { fetch: img200 }) });
+  lay();
+  let jp1 = await prep();
+  ok(jp1.ok && jp1.verdict === 'new' && jp1.change.entry.d === '2026-01-20' && jp1.change.entry.slug === 'a-new-entry' && fetched === 2, 'promote journal: the fixture prepares (date + slug derived, img and url both checked)');
+  fetched = 0;
+  for (const d of ['2026-1-20', '20 Jan 2026', '2026-13-01', '2026-12-32']) {
+    jp1 = await prep({ date: d });
+    ok(jp1.ok === false && jp1.error === '--date "' + d + '" is not YYYY-MM-DD', 'promote journal: --date ' + d + ' → refused');
+  }
+  jp1 = await prep({ slug: 'Not A Slug' });
+  ok(jp1.ok === false && jp1.error === '--slug "Not A Slug" is not a kebab-case slug', 'promote journal: a bad --slug → refused, the flag named');
+  jp1 = await prep({}, HK);
+  ok(jp1.ok === false && /cannot derive a slug from the title "新功能" — pass --slug/.test(jp1.error), 'promote journal: a title with no latin letters → asks for --slug, never an empty slug');
+  ok(fetched === 0, 'promote journal: a refused field costs no network request');
+  jp1 = await prep({ date: '2026-02-31' });
+  known(jp1.ok === false, 'promote journal accepts --date 2026-02-31 (Date.parse rolls it over): card and guid say 2026-02-31, the feed pubDate says "' + (jp1.ok && /<pubDate>([^<]*)/.exec(jp1.change.faces.item)[1]) + '"');
+
+  // the files changed shape but still parse: nothing may be offered
+  const bytes = () => Object.values(F).map(p => fs.readFileSync(p, 'utf8')).join('\0');
+  const none = async (over, extra, re, name) => { lay(over); const b = bytes(), r = await prep(extra); ok(r.ok === false && re.test(r.error) && !r.gate && !r.change && bytes() === b, name + (r.ok ? '' : ' — got: ' + r.error)); };
+  await none({ html: good.html.replace('ENTRIES = [\n', 'ENTRIES = [') }, {}, /no "ENTRIES = \[" line to insert at/, 'promote journal: ENTRIES opens on the same line as its first card → refused, no gate offered');
+  await none({ feed: good.feed.replace('    <item>', '\t<item>') }, {}, /feed\.xml: anchor not found/, 'promote journal: the feed is re-indented → refused, no gate offered');
+  await none({}, { tEn: 'Two\nlines', slug: 'two-lines' }, /did not read back as one new top entry/, 'promote journal: a title that breaks one face → the in-memory read-back refuses it, no gate offered');
   }
 
   fs.rmSync(dir, { recursive: true, force: true });
