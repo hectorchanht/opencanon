@@ -1,0 +1,10 @@
+{
+  "host": "opencanon.dawnstudio.app",
+  "functions": [
+    "/canon.js",
+    "/mcp",
+    "/mcp/"
+  ],
+  "private": [],
+  "public": {}
+}

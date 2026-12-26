@@ -211,7 +211,7 @@ const JOURNAL = '# Journal\n\n## 2026-11-29 — Older\ntext\n\n## 2026-11-30 —
 
   // --- rate limit: every Pages Function goes through functions/_middleware.js → surfaces/ratelimit.js ---
   const RL = require('./surfaces/ratelimit.js');
-  ok(/^import RL from '\.\.\/surfaces\/ratelimit\.js';$/m.test(read('functions/_middleware.js')) && /^export const onRequest = RL\.middleware\(\);$/m.test(read('functions/_middleware.js')), 'functions/_middleware.js applies the rate limit to every Pages Function');
+  ok(/^import RL from '\.\.\/surfaces\/ratelimit\.js';$/m.test(read('functions/_middleware.js')) && /^export const onRequest = \[publish, RL\.middleware\(\)\];$/m.test(read('functions/_middleware.js')), 'functions/_middleware.js applies the rate limit to every Pages Function');
   ok(fs.readdirSync(path.join(__dirname, 'functions')).sort().join() === '_middleware.js,mcp.js', 'functions/ holds only the middleware + /mcp (a new endpoint must be added to the rate-limit tests)');
   let clock = 1e6;
   const mw = RL.middleware({ now: () => clock });
