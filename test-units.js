@@ -3,6 +3,9 @@
 // Added by the 2026-12-07 coverage burn: inboxEntry / ledgerIndex (the promote lookups), the capture gate's
 // target refusals + stale-token refusal + append-without-trailing-newline, shq / gitRoot, check200.
 // 2026-12-08 burn: MCP protocol edges (mcpOne / handle), serveStdio framing + order + batches, propose_capture gating, loadLocal shapes.
+// 2026-12-14 burn: ratelimit units (clientKey, tooMany, sharedHit, layer min, sweep), promote formatters, distill/dedupeKey/enrich.
+// 2026-12-21 burn: strict-parser refusals, journalCheck, the python apply step, inbox review, the capture repo guard.
+// 2026-12-21 second burn: scripts/dawn-chrome.mjs run offline (stubbed fetch), the journal prepare refusals.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -229,6 +232,318 @@ const item = (hash, extra) => JSON.stringify(Object.assign({ at: '2026-12-01T00:
   lr = L.loadLocal({ HOME: dir, OPENCANON_CONFIG: cf });
   ok(lr.error === null && Object.keys(lr.sources).sort().join() === 'a,constructor', 'loadLocal: an id named like a prototype key is just an id (no collision with SOURCES)');
   ok(L.localOpts({ sources: { a: 1 } }, { timeoutMs: 5 }).timeoutMs === 5 && typeof L.localOpts({ sources: {} }).readFile === 'function', 'localOpts: carries the file reader and merges extra opts');
+
+  // --- 2026-12-14 burn: rate-limit units, promote formatters, capture enrich/distill ---------------
+  // Known bugs are asserted as they should be but reported, not counted as failures (product code is not
+  // changed by a coverage burn). When one is fixed, its line flips to "FIXED" — then move it into ok().
+  const known = (cond, name) => console.log((cond ? 'FIXED (move into ok): ' : 'KNOWN BUG: ') + name);
+  const RL = require('./surfaces/ratelimit.js');
+  const rq = h => new Request('https://x/mcp', { method: 'POST', headers: h || {} });
+  ok(RL.clientKey(rq({ 'cf-connecting-ip': '1.1.1.1', 'x-real-ip': '2.2.2.2' })) === '1.1.1.1' && RL.clientKey(rq({ 'x-real-ip': '2.2.2.2' })) === '2.2.2.2' && RL.clientKey(rq()) === 'anon', 'ratelimit clientKey: cf-connecting-ip, then x-real-ip, then one shared "anon" bucket');
+  let tm = RL.tooMany({ retryAfter: 7 }, 60, 60000), tmb = await tm.json();
+  ok(tm.status === 429 && tm.headers.get('retry-after') === '7' && tm.headers.get('cache-control') === 'no-store' && tm.headers.get('x-ratelimit-remaining') === '0' && /retry-after/.test(tm.headers.get('access-control-expose-headers')) &&
+    tmb.jsonrpc === '2.0' && tmb.id === null && tmb.error.code === -32029 && tmb.error.data.limit === 60 && tmb.error.data.windowSeconds === 60 && /Retry after 7 s/.test(tmb.error.message), 'ratelimit tooMany: 429, JSON-RPC error body (code -32029, limit, window), no-store, Retry-After exposed to browsers');
+  // sharedHit: one Cache API key per client per aligned window, TTL = the seconds left in that window.
+  const store = new Map(), puts = [];
+  const sc = { match: async u => store.has(u) ? new Response(store.get(u)) : undefined, put: async (u, r) => { puts.push([u, r.headers.get('cache-control')]); store.set(u, await r.text()); } };
+  let sh = await RL.sharedHit(sc, rq(), '::1', 60000, 6e6 + 15000);
+  ok(sh.count === 1 && sh.retryAfter === 45 && puts[0][0] === 'https://x/__ratelimit/%3A%3A1/100' && puts[0][1] === 'max-age=45', 'ratelimit sharedHit: key URL-encodes the client (IPv6), names the aligned window, TTL = seconds left (45)');
+  sh = await RL.sharedHit(sc, rq(), '::1', 60000, 6e6 + 59999);
+  ok(sh.count === 2 && sh.retryAfter === 1 && puts[1][1] === 'max-age=1', 'ratelimit sharedHit: counts up in the same window; last ms → retryAfter / TTL floor at 1 s');
+  ok((await RL.sharedHit(sc, rq(), '::1', 60000, 6e6 + 60000)).count === 1, 'ratelimit sharedHit: the next aligned window starts again at 1');
+  store.set('https://x/__ratelimit/junk/100', 'not a number');
+  ok((await RL.sharedHit(sc, rq(), 'junk', 60000, 6e6)).count === 1, 'ratelimit sharedHit: an unreadable cached count reads as 0 (no NaN, no crash)');
+  // middleware: remaining is the lower of the two layers; a failing put still falls back to memory.
+  const seeded = new Map([['https://x/__ratelimit/9.9.9.9/100', '50']]);
+  const seededCache = { match: async u => seeded.has(u) ? new Response(seeded.get(u)) : undefined, put: async (u, r) => { seeded.set(u, await r.text()); } };
+  const okNext = () => new Response('ok');
+  let mres = await RL.middleware({ now: () => 6e6, cache: seededCache })({ request: rq({ 'cf-connecting-ip': '9.9.9.9' }), next: okNext });
+  ok(mres.status === 200 && mres.headers.get('x-ratelimit-remaining') === '9', 'ratelimit middleware: x-ratelimit-remaining = the lower of in-memory (59) and shared (60-51=9)');
+  const putFails = RL.middleware({ now: () => 6e6, cache: { match: async () => undefined, put: async () => { throw new Error('put down'); } } });
+  const ce2 = console.error; console.error = () => {};
+  const pst = [];
+  for (let i = 0; i < 61; i++) pst.push((await putFails({ request: rq({ 'cf-connecting-ip': '8.8.8.8' }), next: okNext })).status);
+  console.error = ce2;
+  ok(pst.slice(0, 60).every(s => s === 200) && pst[60] === 429, 'ratelimit middleware: a failing cache.put falls back to the in-memory limit (429 at 61)');
+  mres = await RL.middleware({ now: () => 6e6, cache: null })({ request: rq(), next: okNext });
+  ok(mres.status === 200 && mres.headers.get('x-ratelimit-remaining') === '59', 'ratelimit middleware: cache: null → in-memory only, no shared lookup');
+  mres = await RL.middleware({ now: () => 6e6, cache: null })({ request: rq(), next: () => Response.redirect('https://x/elsewhere', 302) });
+  ok(mres.status === 302 && mres.headers.get('x-ratelimit-limit') === null, 'ratelimit middleware: a response with immutable headers passes through unchanged (no crash)');
+  // limiter: exact window edge and the bounded store's sweep.
+  let lt = 0;
+  const lim = RL.limiter({ now: () => lt, max: 2, windowMs: 1000 });
+  lim.rateLimit('a'); lim.rateLimit('a');
+  const third = lim.rateLimit('a'); lt = 999; const atEdge = lim.rateLimit('a'); lt = 1000; const fresh = lim.rateLimit('a');
+  ok(!third.ok && third.retryAfter === 1 && !atEdge.ok && fresh.ok && fresh.remaining === 1, 'ratelimit limiter: custom max/window; refused until exactly windowMs, then a fresh window');
+  let st = 0;
+  const sweep = RL.limiter({ now: () => st });
+  for (let i = 0; i < RL.KEEP - 1; i++) sweep.rateLimit('old' + i);
+  st = 30000; sweep.rateLimit('live');
+  st = 60000; sweep.rateLimit('new');
+  ok(sweep.size() === 2, 'ratelimit limiter: a full store sweeps only expired windows (keeps the live one, adds the new) — size ' + sweep.size());
+  for (let i = 0; i < 60; i++) sweep.rateLimit('live');
+  ok(!sweep.rateLimit('live').ok, 'ratelimit limiter: the client kept by the sweep keeps its count (still refused)');
+
+  // promote formatters: ledger time, rule_id slug, ledger line, feed date, the three journal faces.
+  for (const [iso, tz, want] of [
+    ['2026-12-07T18:00:00Z', 'America/Edmonton', '2026-12-07T11:00:00-07:00'],
+    ['2026-07-01T12:00:00Z', 'America/Edmonton', '2026-07-01T06:00:00-06:00'],
+    ['2026-03-08T08:59:59Z', 'America/Edmonton', '2026-03-08T01:59:59-07:00'],
+    ['2026-03-08T09:00:00Z', 'America/Edmonton', '2026-03-08T03:00:00-06:00'],
+    ['2026-11-01T07:59:59Z', 'America/Edmonton', '2026-11-01T01:59:59-06:00'],
+    ['2026-11-01T08:00:00Z', 'America/Edmonton', '2026-11-01T01:00:00-07:00'],
+    ['2026-12-07T18:00:00.999Z', 'America/Edmonton', '2026-12-07T11:00:00-07:00'],
+    ['2026-12-07T18:00:00Z', 'Asia/Kolkata', '2026-12-07T23:30:00+05:30'],
+    ['2026-12-07T18:00:00Z', 'America/St_Johns', '2026-12-07T14:30:00-03:30'],
+    ['2026-12-07T18:00:00Z', 'UTC', '2026-12-07T18:00:00+00:00'],
+    ['2026-12-31T23:30:00Z', 'Asia/Hong_Kong', '2027-01-01T07:30:00+08:00']]) {
+    ok(P.zonedIso(iso, tz) === want, 'promote zonedIso ' + iso + ' ' + tz + ' → ' + want + ' (got ' + P.zonedIso(iso, tz) + ')');
+  }
+  ok(throwsLike(() => P.zonedIso('not a time', 'UTC'), /unreadable time/), 'promote zonedIso: an unreadable time throws (never a guessed ts)');
+  const RID = /^[a-z0-9][a-z0-9-]*[a-z0-9]$/;
+  ok(P.slug('Fix https://X.com/a #Tag the THING') === 'fix-the-thing' && P.slug('Café Déjà vu!') === 'cafe-deja-vu' && P.slug('  --Seams   fail_loudly--  ') === 'seams-fail-loudly', 'promote slug: lowercase kebab, links and #tags dropped, accents folded, punctuation collapsed');
+  const longS = P.slug('word '.repeat(30));
+  ok(longS.length <= 60 && RID.test(longS) && P.slug('a'.repeat(70)) === 'a'.repeat(60), 'promote slug: ≤ 60 chars, cut on a word boundary, never a trailing hyphen; one long word is cut at 60');
+  ok(P.slug('正史腦') === '' && P.slug('#only #tags') === '', 'promote slug: a title with no latin letters or digits → "" (promote then refuses and asks for --slug / rule id)');
+  ok(P.ledgerLine({ ts: 't', rule_id: 'r', note: '正史 "q"\n' }) === '{"ts": "t", "rule_id": "r", "note": "正史 \\"q\\"\\n"}', 'promote ledgerLine: Python json.dumps layout (", " / ": "), key order kept, non-ASCII kept raw, quotes and newlines escaped');
+  { const py = spawnSync('python3', ['-c', 'import json,sys; print(json.dumps(json.loads(sys.stdin.read()), ensure_ascii=False))'], { input: JSON.stringify({ ts: '2026-12-07T11:00:00-07:00', note: 'tab\there 正史 \u001f "q" \\ end' }), encoding: 'utf8' });
+    if (py.status === 0) ok(py.stdout.trim() === P.ledgerLine({ ts: '2026-12-07T11:00:00-07:00', note: 'tab\there 正史 \u001f "q" \\ end' }), 'promote ledgerLine == Python json.dumps(ensure_ascii=False) byte for byte (control chars, backslash, CJK)');
+    else console.log('skip: python3 not available for the ledgerLine parity check'); }
+  ok(P.feedDate('2026-12-14') === 'Mon, 14 Dec 2026 16:00:00 -0000' && P.feedDate('2024-02-29') === 'Thu, 29 Feb 2024 16:00:00 -0000' && P.feedDate('2027-01-01') === 'Fri, 01 Jan 2027 16:00:00 -0000', 'promote feedDate: RFC 822 day/month names, zero-padded day, 16:00:00 -0000');
+  const jf = P.journalFaces({ d: '2026-12-14', slug: 'a-b', tag: 'Ship  extra', tEn: 'Fish & <chips>', xEn: 'x > y & z', url: 'https://e.example/?a=1&b=2', img: 'https://e.example/i.png', lEn: 'Read' });
+  ok(/<title>Ship: Fish &amp; &lt;chips&gt;<\/title>/.test(jf.item) && /<link>https:\/\/e\.example\/\?a=1&amp;b=2<\/link>/.test(jf.item) && /<description>x &gt; y &amp; z<\/description>/.test(jf.item) &&
+    /<guid isPermaLink="false">dawn-changelog-2026-12-14-a-b<\/guid>/.test(jf.item) && /<pubDate>Mon, 14 Dec 2026 16:00:00 -0000<\/pubDate>/.test(jf.item), 'promote journalFaces item: XML-escaped title/link/description, title = first tag word + headline, guid + pubDate');
+  ok(jf.card.startsWith(' {\n  "d": "2026-12-14",') && jf.card.endsWith('\n },\n') && JSON.parse(jf.card.trim().replace(/,$/, '')).tEn === 'Fish & <chips>', 'promote journalFaces card: indent-1 JSON inside the array, trailing comma, values raw (JSON, not XML)');
+  ok(jf.section === '## 2026-12-14 — Fish & <chips>\n\n![Fish & <chips>](https://e.example/i.png)\n\nx > y & z\n\n[Read](https://e.example/?a=1&b=2)\n\n', 'promote journalFaces section: the markdown face (heading, image, body, link)');
+  // inboxOf / readRaw: the promote source lookups.
+  const loc = { config: '/cfg.json', error: null, sources: { box: { format: 'inbox', path: '/b' }, led: { format: 'ledger', path: '/l' } } };
+  ok(P.inboxOf('box', loc) === loc.sources.box && throwsLike(() => P.inboxOf('journal', loc), /public source, not an inbox/) && throwsLike(() => P.inboxOf('nope', loc), /no inbox "nope" — register one in \/cfg\.json/) &&
+    throwsLike(() => P.inboxOf('led', loc), /not an inbox \(format ledger\)/) && throwsLike(() => P.inboxOf('box', Object.assign({}, loc, { error: 'config broken' })), /^config broken$/) && throwsLike(() => P.inboxOf('constructor', loc), /no inbox "constructor"/),
+    'promote inboxOf: an inbox → its source; public id, unknown id, wrong format, broken config, prototype key → each refused with why');
+  const rawSrc = { box: { id: 'box', kind: 'file', path: '/b', url: 'file:///b', format: 'inbox' } };
+  ok(await P.readRaw('box', { sources: rawSrc, readFile: async () => INBOX }) === INBOX, 'promote readRaw: returns the raw text the client just validated');
+  let rr = null; try { await P.readRaw('box', { sources: rawSrc, readFile: async () => '{oops\n' }); } catch (e) { rr = e.message; }
+  ok(/^cannot read "box": /.test(rr || ''), 'promote readRaw: a source the client rejects → throws (never hands back unvalidated text): ' + rr);
+
+  // capture pipeline units: distill / dedupeKey / enrich (the hash an item is cited by forever).
+  ok(W.distill('  a  \r\nb\t\r\n\r\n\r\n\r\n c \n') === 'a\nb\n\n c' && W.distill(' \n  \t\n x') === 'x', 'write distill: CRLF/CR → LF, trailing spaces cut, 3+ newlines → one blank line, trimmed; inner indent kept');
+  ok(throwsLike(() => W.distill(' \n\t '), /empty after distilling/) && throwsLike(() => W.distill(null), /nothing to capture/) && throwsLike(() => W.distill('x'.repeat(W.MAX_CHARS + 1)), /capture too long: 8001 chars/) && W.distill('x'.repeat(W.MAX_CHARS)).length === W.MAX_CHARS, 'write distill: empty, non-string and > MAX_CHARS refused; exactly MAX_CHARS passes');
+  ok(W.dedupeKey('Hello   World\n') === W.dedupeKey('hello world') && W.dedupeKey('hello world') !== W.dedupeKey('world hello') && /^sha256:[0-9a-f]{64}$/.test(W.dedupeKey('x')), 'write dedupeKey: case and whitespace ignored, word order counts, sha256:<64 hex>');
+  ok(W.dedupeKey('hello world') === 'sha256:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9', 'write dedupeKey: pinned value (a change re-keys every stored inbox item and breaks every opencanon: citation)');
+  const en = W.enrich('First line #Canon #canon #dawn-ai #長期\nsee https://a.example/x (and [https://b.example/y]) "https://c.example/z" #2026');
+  ok(en.title === 'First line #Canon #canon #dawn-ai #長期' && JSON.stringify(en.tags) === '["canon","dawn-ai","長期","2026"]' && JSON.stringify(en.urls) === '["https://a.example/x","https://b.example/y","https://c.example/z"]' && en.via === 'opencanon-cli' && en.hash === W.dedupeKey(en.text),
+    'write enrich: title = first line; tags lowercased, deduped, unicode + digits; urls stop at ) ] " ; hash = dedupeKey');
+  ok(W.enrich('a'.repeat(81)).title === 'a'.repeat(79) + '…' && W.enrich('a'.repeat(80)).title === 'a'.repeat(80) && W.enrich('C# is not #a-tag? x#no').tags.join() === 'a-tag', 'write enrich: title cut to 79 + … only above 80 chars; "#" must start a word to be a tag');
+  const surr = W.enrich('a'.repeat(78) + '😀 tail').title;
+  known(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(surr), 'write enrich title cut splits a surrogate pair: an emoji at char 79 leaves a lone high surrogate before "…" (stored in the inbox, shown as �) — slice(0, 79) counts UTF-16 units');
+  const pun = W.enrich('see https://a.example/x. and https://b.example/y, then https://c.example/z;').urls;
+  known(JSON.stringify(pun) === '["https://a.example/x","https://b.example/y","https://c.example/z"]', 'write enrich urls keep sentence punctuation: "https://a.example/x." stored with the trailing . , ; (got ' + JSON.stringify(pun) + ')');
+
+  // --- 2026-12-21 burn: strict-parser refusals, journalCheck, the gate's python apply step, inbox review, the repo guard ---
+  {
+  const HX = c => 'sha256:' + c.repeat(64);
+  // parsers: each refusal branch that keeps a changed source from reading as a value
+  ok(['parseJournal', 'parseLedger', 'parseInbox', 'parseJournalCards', 'parseFeed'].every(k => [null, undefined, 7, {}].every(v => throwsLike(() => C[k](v), /not text|not an RSS feed/))), 'parsers: a non-string source → throws, never an empty value');
+  const cardOf = (slug, d, extra) => Object.assign({ d, cat: 'infra', tag: 'Infra', slug, tEn: 'Title ' + slug, tZh: '標題', xEn: 'Body', xZh: '內文', img: 'https://a.example/i.png', fit: 'cover', url: 'https://a.example/', lEn: 'Open', lZh: '開啟' }, extra || {});
+  const page = cards => '<script>\nvar ENTRIES = [\n' + cards.map(c => JSON.stringify(c)).join(',\n') + '\n];\nvar after = ["]"];\n</script>\n';
+  const tricky = 'a "quoted ]" and } and a trailing backslash \\';
+  let pc = C.parseJournalCards(page([cardOf('one', '2026-12-01', { xEn: tricky }), cardOf('two', '2026-12-03'), cardOf('three', '2026-12-03')]));
+  ok(pc.count === 3 && pc.latest.slug === 'two' && pc.cats.infra === 3, 'parseJournalCards: brackets, escaped quotes and a trailing backslash inside strings do not end the array; latest = max date, first wins a tie');
+  ok(throwsLike(() => C.parseJournalCards('var ENTRIES = [{"d":"2026-12-01"'), /never closes/) && throwsLike(() => C.parseJournalCards('var ENTRIES = [];'), /ENTRIES is empty/) && throwsLike(() => C.parseJournalCards("var ENTRIES = [{d:'x'}];"), /ENTRIES is not JSON/), 'parseJournalCards: a truncated, empty or non-JSON array → throws');
+  ok(throwsLike(() => C.parseJournalCards(page([cardOf('one', 'soon')])), /one has an unreadable date/) && throwsLike(() => C.parseJournalCards(page([cardOf('one', '2026-12-01'), cardOf('one', '2026-12-02')])), /duplicate slug one/), 'parseJournalCards: unreadable date, repeated slug → throws');
+  const feedItem = (guid, title) => '    <item>\n      <title>' + title + '</title>\n      <guid isPermaLink="false">' + guid + '</guid>\n      <pubDate>Tue, 01 Dec 2026 16:00:00 -0000</pubDate>\n    </item>\n';
+  const feedOf = items => '<rss version="2.0">\n  <channel>\n' + items.join('') + '  </channel>\n</rss>\n';
+  ok(C.parseFeed(feedOf([feedItem('g1', 'A'), feedItem('g2', 'B')])).latest.guid === 'g1' && throwsLike(() => C.parseFeed(feedOf([feedItem('g1', 'A'), feedItem('g1', 'B')])), /duplicate guid g1/), 'parseFeed: first item wins a date tie; a repeated guid → throws');
+  ok(C.parseJournal('## 2026-13-45 — Not a date\n\n## 2026-12-01 — Real\n').count === 1 && throwsLike(() => C.parseJournal('## 2026-13-45 — Not a date\n'), /no dated entries/), 'parseJournal: an impossible date is not an entry; nothing else → throws');
+  const bare = C.inboxItems(JSON.stringify({ at: '2026-12-01T00:00:00Z', hash: HX('a'), text: 'line one\nsecret body', tags: ['x', 7, null] }) + '\n\n');
+  ok(bare.length === 1 && bare[0].title === 'line one' && bare[0].tags.join() === 'x' && !JSON.stringify(bare).includes('secret body'), 'inboxItems: no stored title → first line only; non-string tags dropped; the body never comes back');
+
+  // read(): the source shapes a surface could hand over wrongly
+  const rd = (src, extra) => C.read('p', Object.assign({ sources: { p: src }, readFile: async () => { throw new Error('must not read'); } }, extra || {}));
+  let rx = await rd({ id: 'p', kind: 'file', format: 'ledger' });
+  ok(rx.ok === false && rx.error === 'private source has no path' && rx.url === null, 'read: a private source with no path → a failure value, the file reader is never called');
+  rx = await rd({ id: 'p', kind: 'file', path: '/x', format: 'constructor' });
+  ok(rx.ok === false && /unknown format "constructor"/.test(rx.error), 'read: a format named like a prototype key is unknown, never called');
+  const keepFetch = globalThis.fetch;
+  try { globalThis.fetch = undefined; rx = await C.read('registry'); } finally { globalThis.fetch = keepFetch; }
+  ok(rx.ok === false && rx.error === 'no fetch available' && rx.url === C.SOURCES.registry.url, 'read: a runtime with no fetch → a failure value naming the source');
+
+  // journalCheck: the gate's read-back. Its exit code is all that stands between a half-landed entry and the push.
+  const jd = path.join(dir, 'journal'); fs.mkdirSync(path.join(jd, 'changelog'), { recursive: true });
+  const jp = path.join(jd, 'changelog.html'), fp = path.join(jd, 'changelog', 'feed.xml'), mp = path.join(jd, 'changelog.md');
+  const oldC = cardOf('old', '2026-12-01'), newC = cardOf('new', '2026-12-02', { ref: 'opencanon:' + HX('a') });
+  const faces = cs => { const f = cs.map(P.journalFaces); fs.writeFileSync(jp, page(cs)); fs.writeFileSync(fp, feedOf(f.map(x => x.item))); fs.writeFileSync(mp, '# Journal\n\n' + f.map(x => x.section).join('')); };
+  const jc = (slug, ref) => P.journalCheck(jp, slug || 'new', ref || newC.ref);
+  faces([newC, oldC]);
+  let jr = await jc();
+  ok(jr.ok === true && jr.error === undefined && Object.values(jr.checks).every(Boolean) && JSON.stringify(jr.counts) === '{"cards":2,"feed":2,"md":2}', 'journalCheck: three faces agree, this entry on top, citing the item → ok');
+  jr = await jc('new', 'opencanon:' + HX('b'));
+  ok(jr.ok === false && jr.checks.card === false && jr.checks.feed && jr.checks.md, 'journalCheck: the card cites another item → not ok');
+  ok((await jc('old')).ok === false && (await jc('missing')).ok === false, 'journalCheck: an entry that is not on top, or not there → not ok (no throw)');
+  fs.writeFileSync(fp, feedOf([P.journalFaces(oldC).item]));
+  jr = await jc();
+  ok(jr.ok === false && jr.checks.counts === false && jr.checks.feed === false && jr.checks.card && jr.checks.md, 'journalCheck: the entry missing from the feed only → not ok, and the check that failed is named');
+  faces([newC, oldC]); fs.writeFileSync(mp, fs.readFileSync(mp, 'utf8').replace('Title new\n', 'Retitled\n'));
+  jr = await jc();
+  ok(jr.ok === false && jr.checks.md === false && jr.checks.counts && jr.checks.feed, 'journalCheck: same counts but the md title drifted → not ok');
+  faces([newC, oldC]); fs.writeFileSync(fp, fs.readFileSync(fp, 'utf8').replace('dawn-changelog-2026-12-02-new', 'dawn-changelog-2026-12-02-other'));
+  jr = await jc();
+  ok(jr.ok === false && jr.checks.feed === false && jr.checks.counts && jr.checks.md && jr.checks.card, 'journalCheck: same counts but the feed guid drifted → not ok');
+  fs.rmSync(fp); fs.writeFileSync(mp, 'nothing dated\n');
+  jr = await jc();
+  ok(jr.ok === false && /feed: ENOENT/.test(jr.error) && /md: journal: no dated entries/.test(jr.error) && !jr.checks, 'journalCheck: unreadable faces → not ok, every broken one named');
+
+  // APPLY_PY: the script the owner runs in the target repo. Later file refused → the earlier ones stay untouched.
+  const pyRun = (ops, ref) => spawnSync('python3', ['-c', P.APPLY_PY, Buffer.from(JSON.stringify({ ref: ref || newC.ref, ops })).toString('base64')], { cwd: jd, encoding: 'utf8' });
+  if (spawnSync('python3', ['--version']).status === 0) {
+    const w = (n, s) => fs.writeFileSync(path.join(jd, n), s), g = n => fs.readFileSync(path.join(jd, n), 'utf8');
+    const ops = [{ file: 'a.txt', where: 'after', anchor: 'TOP\r\n', text: '長 😀\r\n' }, { file: 'b.txt', where: 'before', anchor: 'OLD', text: 'NEW ' }];
+    w('a.txt', 'TOP\r\nrest\r\nTOP\r\n'); w('b.txt', 'moved');
+    let pr = pyRun(ops);
+    ok(pr.status !== 0 && /anchor moved in b\.txt - nothing written/.test(pr.stderr) && g('a.txt') === 'TOP\r\nrest\r\nTOP\r\n' && g('b.txt') === 'moved', 'apply step: the second file\'s anchor moved → exit != 0 and the first file is untouched (no partial entry)');
+    w('b.txt', 'OLD cites ' + newC.ref);
+    pr = pyRun(ops);
+    ok(pr.status !== 0 && /already cites .* in b\.txt/.test(pr.stderr) && g('a.txt') === 'TOP\r\nrest\r\nTOP\r\n', 'apply step: only the second file already cites the item → refused, the first file is untouched');
+    w('b.txt', 'x OLD OLD');
+    pr = pyRun(ops);
+    ok(pr.status === 0 && g('a.txt') === 'TOP\r\n長 😀\r\nrest\r\nTOP\r\n' && g('b.txt') === 'x NEW OLD OLD', 'apply step: inserts at the FIRST anchor only; CRLF and non-ASCII text kept byte for byte');
+  } else console.log('skip: no python3 — apply step not run');
+
+  // promote: the refusals no run in test.js reaches
+  const pdir = path.join(dir, 'prepo'); fs.mkdirSync(path.join(pdir, '.git'), { recursive: true });
+  const put = (n, s) => { const p = path.join(pdir, n); fs.writeFileSync(p, s); return p; };
+  const srcOf = (id, p, format, capture) => ({ id, kind: 'file', path: p, url: 'file://' + p, format, owner: null, capture: !!capture });
+  const ev = (rule_id, note) => JSON.stringify({ ts: '2026-12-01T00:00:00Z', rule_id, event: 'stated', note });
+  const boxP = path.join(dir, 'review-inbox.jsonl');
+  const T0 = '2026-12-05T00:00:00Z';
+  fs.writeFileSync(boxP, [['a', T0], ['b', T0], ['c', '2026-12-06T00:00:00Z']].map(([c, at]) => JSON.stringify({ at, hash: HX(c), title: 'Item ' + c, text: 'Item ' + c })).join('\n') + '\n');
+  const pl = { config: 'cfg', error: null, sources: { box: srcOf('box', boxP, 'inbox'), led: srcOf('led', put('led.jsonl', ev('r1', 'x') + '\n'), 'ledger') } };
+  const po = extra => Object.assign({ local: pl, opts: L.localOpts(pl) }, extra);
+  let p1 = await P.promote('box', HX('a'), po({}));
+  ok(p1.ok === false && p1.to === null && /--to <canon-id>/.test(p1.error), 'promote: no target → refused, never a default target');
+  p1 = await P.promote('box', HX('a'), po({ to: 'led', scope: '  ' }));
+  ok(p1.ok === false && p1.error === '--scope is empty', 'promote ledger: a blank --scope → refused');
+  p1 = await P.promote('box', HX('a'), po({ to: 'led' }));
+  const app = p1.ok && p1.gate.steps[1].cmd;
+  ok(p1.ok && app.startsWith("printf '%s\\n' "), 'promote ledger: target ends in a newline → plain append');
+  put('led.jsonl', ev('r1', 'x'));
+  p1 = await P.promote('box', HX('a'), po({ to: 'led' }));
+  const sh = p1.ok ? spawnSync('/bin/sh', ['-c', p1.gate.steps[1].cmd], { cwd: pdir, encoding: 'utf8' }) : { status: -1 };
+  ok(sh.status === 0 && C.parseLedger(fs.readFileSync(path.join(pdir, 'led.jsonl'), 'utf8')).count === 2, 'promote ledger: target with no final newline → the printed append, run for real, still gives two parseable events');
+
+  // inbox review
+  const Inb = require('./surfaces/inbox.js');
+  let rv = await Inb.review('box', po({}));
+  ok(rv.ok && rv.items.map(i => i.title.slice(-1)).join('') === 'cba' && rv.items.every(i => !('n' in i)), 'inbox review: newest first; equal timestamps → the later line first');
+  ok(rv.ok && rv.items.filter(i => !i.unpromoted).map(i => i.title).join() === 'Item a' && rv.targets[0].cites === 1, 'inbox review: the item just landed in the ledger reads as promoted, the others do not');
+  const noT = { config: 'cfg', error: null, sources: { box: pl.sources.box } };
+  rv = await Inb.review('box', { local: noT, opts: L.localOpts(noT) });
+  ok(rv.ok && rv.targets.length === 0 && rv.items.every(i => i.unpromoted) && /no registered target/.test(rv.note), 'inbox review: no registered target → all unpromoted, and the note says why');
+  put('led.jsonl', '{broken\n');
+  rv = await Inb.review('box', po({}));
+  ok(rv.ok === false && /cannot read "led"/.test(rv.error) && !rv.items, 'inbox review: a broken target fails the review — never shown as "unpromoted"');
+
+  // CLI: a broken private config
+  const badCfg = path.join(dir, 'broken.json'); fs.writeFileSync(badCfg, '{');
+  const cs = spawnSync(process.execPath, [path.join(__dirname, 'bin/opencanon.js'), 'sources'], { encoding: 'utf8', env: Object.assign({}, process.env, { OPENCANON_CONFIG: badCfg }) });
+  ok(cs.status === 1 && /not JSON/.test(cs.stderr) && JSON.parse(cs.stdout).map(s => s.id).join() === Object.keys(C.SOURCES).join(), 'CLI sources: broken private config → public ones listed, the error on stderr, exit 1');
+
+  // the repo guard ("OpenCanon never writes a repo's files")
+  const capOf = async (p, text) => {
+    const loc = { config: 'cfg', error: null, sources: { cap: srcOf('cap', p, 'inbox', true) } }, o = { local: loc, opts: L.localOpts(loc) };
+    const dry = await W.capture('cap', text, o);
+    return dry.ok ? W.capture('cap', text, Object.assign({ apply: dry.approve }, o)) : dry;
+  };
+  const inRepo = put('inrepo.jsonl', '');
+  let gr = await capOf(inRepo, 'direct');
+  ok(gr.ok === false && /inside the git repository/.test(gr.error) && fs.readFileSync(inRepo, 'utf8') === '', 'capture: a target inside a git repo → refused, file unchanged');
+  const fl = path.join(dir, 'file-link.jsonl'); fs.symlinkSync(inRepo, fl);
+  fs.mkdirSync(path.join(pdir, 'sub')); fs.writeFileSync(path.join(pdir, 'sub', 'i.jsonl'), '');
+  const dl = path.join(dir, 'dir-link'); fs.symlinkSync(path.join(pdir, 'sub'), dl);
+  await capOf(fl, 'via file link'); await capOf(path.join(dl, 'i.jsonl'), 'via dir link');
+  known(fs.readFileSync(inRepo, 'utf8') === '' && fs.readFileSync(path.join(pdir, 'sub', 'i.jsonl'), 'utf8') === '', 'write targetOf repo guard is bypassed by a symlink: a capture target that is (or sits under) a symlink into a git repo is written — gitRoot walks the unresolved path');
+
+  const cited = C.ledgerIndex(ev('r1', 'Owner capture (opencanon:' + HX('a') + '): 「follow-up to opencanon:' + HX('b') + '」')).refs;
+  known(cited.length === 1 && cited[0] === HX('a'), 'canon ledgerIndex counts a citation quoted inside the captured text: promoting an item that mentions opencanon:<other hash> marks the other item "already-promoted", so it can never be promoted');
+  const tagN = C.parseInbox(JSON.stringify({ at: T0, hash: HX('a'), text: 'x', tags: ['constructor'] })).tags.constructor;
+  known(tagN === 1, 'canon parseInbox/parseLedger tally on a plain {}: a tag or event named "constructor" gets the count ' + JSON.stringify(String(tagN)));
+  let regErr = null; try { C.parseRegistry({ statuses: { live: 'x' }, products: [{ slug: 'constructor', name: 'n', status: 'live', url: 'https://a.example/', descEn: 'e', descZh: 'z' }] }); } catch (e) { regErr = e.message; }
+  known(regErr === null, 'canon parseRegistry (same in parseJournalCards, parseFeed): one slug named "constructor" fails the whole source: ' + regErr);
+  const dash = await W.propose('cap', '-', (() => { const loc = { config: 'cfg', error: null, sources: { cap: srcOf('cap', path.join(dir, 'absent.jsonl'), 'inbox', true) } }; return { local: loc, opts: L.localOpts(loc) }; })());
+  known(dash.ok === false || !/ '-'$/.test(dash.owner), 'write propose: text "-" gives the owner line "' + dash.owner + '", which reads stdin instead of capturing "-"');
+  }
+
+  // --- 2026-12-21 second burn: scripts/dawn-chrome.mjs (a CI gate) offline, and the journal prepare refusals ---
+  {
+  // The gate must never pass silently. The real script runs in a scratch repo; only its fetch is stubbed.
+  const chromeRepo = name => { const d = path.join(dir, name); fs.mkdirSync(path.join(d, 'scripts'), { recursive: true }); fs.copyFileSync(path.join(__dirname, 'scripts/dawn-chrome.mjs'), path.join(d, 'scripts/dawn-chrome.mjs')); return d; };
+  const cstub = path.join(dir, 'chrome-stub.cjs'), ctmp = path.join(dir, 'chrome-tmp'); fs.mkdirSync(ctmp);
+  fs.writeFileSync(cstub, 'if (process.env.CH_MODE) globalThis.fetch = async u => { if (process.env.CH_MODE === "throw") throw new Error("offline");' +
+    ' const s = Number(process.env.CH_MODE); return { ok: s === 200, status: s, text: async () => process.env.CH_BODY.replace("@URL", String(u)) }; };\n');
+  const chrome = (repo, body, args, mode) => spawnSync(process.execPath, ['--require', cstub, path.join(repo, 'scripts/dawn-chrome.mjs')].concat(args || []),
+    { encoding: 'utf8', cwd: dir, timeout: 20000, env: Object.assign({}, process.env, { CH_MODE: mode || '200', CH_BODY: body, TMPDIR: ctmp }) });
+  const says = (line, code) => 'delete process.env.CH_MODE; console.log("@URL"); console.log("ARGS " + JSON.stringify(process.argv.slice(2))); console.log(' + JSON.stringify(line) + '); process.exitCode = ' + (code || 0) + ';';
+  const crepo = chromeRepo('chrome'), real = fs.realpathSync(crepo);
+  const argsOf = r => { const m = /^ARGS (.*)$/m.exec(r.stdout); return m ? JSON.parse(m[1]) : []; };
+  let cr = chrome(crepo, says('dawn-chrome: OK'));
+  ok(cr.status === 0 && argsOf(cr)[0] === 'check' && fs.realpathSync(argsOf(cr)[1]) === real && cr.stdout.includes('https://dawnstudio.app/lib/dawn-chrome/v1/dawn-chrome.mjs'), 'dawn-chrome: no argument → fetches the shared component and runs `check` on this repo (not the cwd), exit 0');
+  cr = chrome(crepo, says('synced'), ['sync']);
+  ok(cr.status === 0 && argsOf(cr)[0] === 'sync', 'dawn-chrome sync: the command is passed on, exit 0');
+  cr = chrome(crepo, 'console.error("header drifted"); process.exitCode = 3;');
+  ok(cr.status === 3 && /header drifted/.test(cr.stderr), 'dawn-chrome check: the component fails → its exit code and stderr come through');
+  cr = chrome(crepo, 'export const nothing = 1;');
+  ok(cr.status === 1 && /component did not run/.test(cr.stderr), 'dawn-chrome check: the component exits 0 without saying OK → exit 1, never a silent pass');
+  cr = chrome(crepo, '<!doctype html><title>moved</title>');
+  ok(cr.status !== 0 && cr.status !== null, 'dawn-chrome check: the URL serves an HTML page with 200 → fails');
+  cr = chrome(crepo, 'process.kill(process.pid, "SIGKILL");');
+  ok(cr.status === 1, 'dawn-chrome check: the component is killed by a signal → exit 1 (no exit code is not 0)');
+  cr = chrome(crepo, '', ['check'], '404');
+  ok(cr.status === 1 && /cannot fetch .*HTTP 404/.test(cr.stderr), 'dawn-chrome check: the component URL answers 404 → exit 1, the URL and status named');
+  ok(chrome(crepo, '', ['check'], 'throw').status === 1, 'dawn-chrome check: no network → exit 1');
+  ok(fs.readdirSync(ctmp).filter(n => /^dawn-chrome-/.test(n)).length === 0, 'dawn-chrome: the fetched component is removed from the temp dir after every run');
+  const spaced = chromeRepo('chrome with space');
+  cr = chrome(spaced, says('dawn-chrome: OK'));
+  known(argsOf(cr)[1] === fs.realpathSync(spaced), 'scripts/dawn-chrome.mjs passes a URL-encoded repo path when the checkout path has a space or non-ASCII character: ' + JSON.stringify(path.basename(argsOf(cr)[1] || '')));
+
+  // promote --to a journal: what prepare refuses before anything is offered
+  const HJ = 'sha256:' + 'e'.repeat(64), HK = 'sha256:' + 'f'.repeat(64);
+  const jr2 = path.join(dir, 'jrepo'); fs.mkdirSync(path.join(jr2, '.git'), { recursive: true }); fs.mkdirSync(path.join(jr2, 'changelog'));
+  const old = { d: '2026-01-10', cat: 'infra', tag: 'Infra', slug: 'old', tEn: 'Old entry', tZh: '舊', xEn: 'Body', xZh: '內文', img: 'https://a.example/i.png', fit: 'cover', url: 'https://a.example/', lEn: 'Open', lZh: '開啟' };
+  const of = P.journalFaces(old);
+  const F = { html: path.join(jr2, 'changelog.html'), feed: path.join(jr2, 'changelog', 'feed.xml'), md: path.join(jr2, 'changelog.md') };
+  const good = { html: '<script>\nvar ENTRIES = [\n' + of.card.replace(/,\n$/, '\n') + '];\n</script>\n', feed: '<rss version="2.0">\n  <channel>\n' + of.item + '  </channel>\n</rss>\n', md: '# Journal\n\n' + of.section };
+  const lay = over => { const g = Object.assign({}, good, over || {}); Object.keys(F).forEach(k => fs.writeFileSync(F[k], g[k])); };
+  const jbox = path.join(dir, 'jbox.jsonl');
+  fs.writeFileSync(jbox, [[HJ, 'A new entry\nThe body.'], [HK, '新功能\nThe body.']].map(([hash, text]) => JSON.stringify({ at: '2026-01-20T18:00:00Z', hash, title: text.split('\n')[0], text })).join('\n') + '\n');
+  const fsrc = (id, p, format) => ({ id, kind: 'file', path: p, url: 'file://' + p, format, owner: null, capture: false });
+  const jl = { config: 'cfg', error: null, sources: { box: fsrc('box', jbox, 'inbox'), jou: fsrc('jou', F.html, 'journal-cards') } };
+  let fetched = 0;
+  const img200 = async () => { fetched++; return { status: 200, headers: { get: () => 'image/png' } }; };
+  const flags = { cat: 'infra', tag: 'Infra', tZh: '新條目', xZh: '內文', img: 'https://a.example/n.png', fit: 'cover', url: 'https://a.example/n', lEn: 'Open', lZh: '開啟' };
+  const prep = (extra, hash) => P.promote('box', hash || HJ, { local: jl, to: 'jou', fields: Object.assign({}, flags, extra || {}), opts: Object.assign({}, L.localOpts(jl), { fetch: img200 }) });
+  lay();
+  let jp1 = await prep();
+  ok(jp1.ok && jp1.verdict === 'new' && jp1.change.entry.d === '2026-01-20' && jp1.change.entry.slug === 'a-new-entry' && fetched === 2, 'promote journal: the fixture prepares (date + slug derived, img and url both checked)');
+  fetched = 0;
+  for (const d of ['2026-1-20', '20 Jan 2026', '2026-13-01', '2026-12-32']) {
+    jp1 = await prep({ date: d });
+    ok(jp1.ok === false && jp1.error === '--date "' + d + '" is not YYYY-MM-DD', 'promote journal: --date ' + d + ' → refused');
+  }
+  jp1 = await prep({ slug: 'Not A Slug' });
+  ok(jp1.ok === false && jp1.error === '--slug "Not A Slug" is not a kebab-case slug', 'promote journal: a bad --slug → refused, the flag named');
+  jp1 = await prep({}, HK);
+  ok(jp1.ok === false && /cannot derive a slug from the title "新功能" — pass --slug/.test(jp1.error), 'promote journal: a title with no latin letters → asks for --slug, never an empty slug');
+  ok(fetched === 0, 'promote journal: a refused field costs no network request');
+  jp1 = await prep({ date: '2026-02-31' });
+  known(jp1.ok === false, 'promote journal accepts --date 2026-02-31 (Date.parse rolls it over): card and guid say 2026-02-31, the feed pubDate says "' + (jp1.ok && /<pubDate>([^<]*)/.exec(jp1.change.faces.item)[1]) + '"');
+
+  // the files changed shape but still parse: nothing may be offered
+  const bytes = () => Object.values(F).map(p => fs.readFileSync(p, 'utf8')).join('\0');
+  const none = async (over, extra, re, name) => { lay(over); const b = bytes(), r = await prep(extra); ok(r.ok === false && re.test(r.error) && !r.gate && !r.change && bytes() === b, name + (r.ok ? '' : ' — got: ' + r.error)); };
+  await none({ html: good.html.replace('ENTRIES = [\n', 'ENTRIES = [') }, {}, /no "ENTRIES = \[" line to insert at/, 'promote journal: ENTRIES opens on the same line as its first card → refused, no gate offered');
+  await none({ feed: good.feed.replace('    <item>', '\t<item>') }, {}, /feed\.xml: anchor not found/, 'promote journal: the feed is re-indented → refused, no gate offered');
+  await none({}, { tEn: 'Two\nlines', slug: 'two-lines' }, /did not read back as one new top entry/, 'promote journal: a title that breaks one face → the in-memory read-back refuses it, no gate offered');
+  }
 
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(passed + ' passed, ' + failed + ' failed');
