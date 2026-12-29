@@ -3,6 +3,7 @@
 // Added by the 2026-12-07 coverage burn: inboxEntry / ledgerIndex (the promote lookups), the capture gate's
 // target refusals + stale-token refusal + append-without-trailing-newline, shq / gitRoot, check200.
 // 2026-12-08 burn: MCP protocol edges (mcpOne / handle), serveStdio framing + order + batches, propose_capture gating, loadLocal shapes.
+// 2026-12-28 burn: the publish allowlist and the deployed Pages chain (functions/), index.html's own script run on a small DOM.
 // 2026-12-14 burn: ratelimit units (clientKey, tooMany, sharedHit, layer min, sweep), promote formatters, distill/dedupeKey/enrich.
 // 2026-12-21 burn: strict-parser refusals, journalCheck, the python apply step, inbox review, the capture repo guard.
 // 2026-12-21 second burn: scripts/dawn-chrome.mjs run offline (stubbed fetch), the journal prepare refusals.
@@ -543,6 +544,134 @@ const item = (hash, extra) => JSON.stringify(Object.assign({ at: '2026-12-01T00:
   await none({ html: good.html.replace('ENTRIES = [\n', 'ENTRIES = [') }, {}, /no "ENTRIES = \[" line to insert at/, 'promote journal: ENTRIES opens on the same line as its first card → refused, no gate offered');
   await none({ feed: good.feed.replace('    <item>', '\t<item>') }, {}, /feed\.xml: anchor not found/, 'promote journal: the feed is re-indented → refused, no gate offered');
   await none({}, { tEn: 'Two\nlines', slug: 'two-lines' }, /did not read back as one new top entry/, 'promote journal: a title that breaks one face → the in-memory read-back refuses it, no gate offered');
+  }
+
+  // === 2026-12-28 burn: the publish allowlist, the deployed request chain, the page's own script ===
+  {
+  // functions/*.js are ES modules bundled by Pages (JSON imports without attributes, which Node refuses), so the
+  // real source is loaded with only its import lines rewritten. A changed import list fails here, never skips.
+  const { pathToFileURL } = require('url');
+  const mdir = path.join(dir, 'fn'); fs.mkdirSync(mdir);
+  const repoFile = f => fs.readFileSync(path.join(__dirname, f), 'utf8');
+  let copies = 0;
+  const loadFn = async f => {
+    let left = 0;
+    const src = repoFile(f).replace(/^import (\w+) from '(\.\.\/[^']+)';$/gm, (_, name, rel) => {
+      const abs = path.resolve(__dirname, 'functions', rel);
+      return /\.json$/.test(rel) ? 'const ' + name + ' = ' + fs.readFileSync(abs, 'utf8').trim() + ';' : 'import ' + name + ' from ' + JSON.stringify(pathToFileURL(abs).href) + ';';
+    });
+    for (const m of src.matchAll(/^import .* from (.*)$/gm)) if (!/^"file:/.test(m[1])) left++;
+    ok(left === 0, f + ': every import is one this loader knows');
+    const p = path.join(mdir, 'copy' + (++copies) + '.mjs'); fs.writeFileSync(p, src);
+    return import(pathToFileURL(p).href); // a new file each time = a new isolate (its own in-memory limiter)
+  };
+  const mwMod = await loadFn('functions/_middleware.js');
+
+  // isPublic: the site's files and the spellings Pages redirects to them, nothing else.
+  for (const p of ['/', '/index.html', '/index', '/404', '/404.html', '/404/', '/og.png', '/favicon.svg', '/icon-192.png', '/dawn-chrome.json', '/v1/canon.js', '/v1/canon.mjs'])
+    ok(mwMod.isPublic(p) === true, 'publish: ' + p + ' is public');
+  for (const p of ['/v1x/canon.js', '/v10/canon.js', '/x/v1/canon.js', '/og.png.bak', '/og', '/favicon.svg.html.bak', '/README', '/README.html', '/README.md/', '/README.md/index.html', '/index.html.bak', '/V1/canon.js', '/.git/config', '/mcp'])
+    ok(mwMod.isPublic(p) === false, 'publish: ' + p + ' is not on the static allowlist (no prefix or suffix slip)');
+  const tracked = spawnSync('git', ['ls-files'], { cwd: __dirname, encoding: 'utf8' }).stdout.split('\n').filter(Boolean);
+  const repoOnly = tracked.filter(f => /^(\.|_|bin\/|surfaces\/|functions\/|scripts\/)|\.md$|^test|^package\.json$|^dawn-publish\.json$/.test(f));
+  ok(repoOnly.length > 20 && repoOnly.includes('README.en.md') && repoOnly.includes('_routes.json'), 'publish: the repo-only file list is real (' + repoOnly.length + ' files)');
+  const leaked = repoOnly.filter(f => mwMod.isPublic('/' + f));
+  ok(leaked.length === 0, 'publish: no tracked repo-only file is public — leaked: ' + leaked.join(', '));
+  const refs = [];
+  for (const f of ['index.html', '404.html']) for (const m of repoFile(f).matchAll(/\b(?:src|href|content)="(\/(?!\/)[^"#?]*|https:\/\/opencanon\.dawnstudio\.app\/[^"#?]*)/g)) refs.push(new URL(m[1], 'https://opencanon.dawnstudio.app').pathname);
+  ok(refs.includes('/v1/canon.js') && refs.includes('/og.png') && refs.every(mwMod.isPublic), 'publish: every same-origin file the pages load is public — blocked: ' + refs.filter(p => !mwMod.isPublic(p)).join(', '));
+
+  // The deployed chain as Pages runs it: onRequest[0] → onRequest[1] → functions/mcp.js (or the static file).
+  const mcpFn = await loadFn('functions/mcp.js');
+  const asked = [];
+  const env = { CF_PAGES_COMMIT_SHA: 'abc123', ASSETS: { fetch: async u => { asked.push(String(u)); return new Response('<h1>not found page</h1>', { status: 200, headers: { 'x-asset': '1' } }); } } };
+  const hits = [];
+  const site = (mod, url, init) => {
+    const request = new Request('https://opencanon.dawnstudio.app' + url, init);
+    const last = ctx => { hits.push(url); return /^\/mcp\/?$/.test(new URL(url, 'https://x').pathname) ? mcpFn.onRequest(ctx) : new Response('STATIC ' + url); };
+    const run = i => { const ctx = { request, env, next: () => run(i + 1) }; return i < mod.onRequest.length ? mod.onRequest[i](ctx) : last(ctx); };
+    return Promise.resolve(run(0));
+  };
+  let pr = await site(mwMod, '/README.md?x=1');
+  ok(pr.status === 404 && (await pr.text()) === '<h1>not found page</h1>' && hits.length === 0 && asked.join() === 'https://opencanon.dawnstudio.app/404', 'publish: a repo-only path → 404 with the site\'s own page (asked for /404, no query); the file is never reached');
+  ok(pr.headers.get('cache-control') === 'no-store' && pr.headers.get('x-content-type-options') === 'nosniff' && /^text\/html/.test(pr.headers.get('content-type')) && pr.headers.get('x-asset') === null, 'publish: the 404 is uncached HTML with its own headers (none copied from the asset)');
+  pr = await site(mwMod, '/surfaces/write.js', { method: 'HEAD' });
+  ok(pr.status === 404 && (await pr.text()) === '' && hits.length === 0, 'publish: HEAD on a repo-only path → 404, no body');
+  for (const [u, m] of [['/mcp/extra', 'POST'], ['/functions/mcp.js', 'POST'], ['/__ratelimit/1.2.3.4/1', 'GET'], ['/v1/../package.json', 'GET'], ['/v1/%2e%2e/package.json', 'GET']])
+    ok((await site(mwMod, u, { method: m })).status === 404 && hits.length === 0, 'publish: ' + m + ' ' + u + ' → 404, no function and no file behind it');
+  pr = await site(mwMod, '/v1/canon.js');
+  ok(pr.status === 200 && (await pr.text()) === 'STATIC /v1/canon.js', 'publish: a public file passes through');
+  ok((await site(mwMod, '/canon.js')).status === 200, 'publish: the old /canon.js link still reaches its redirect');
+
+  // Production defaults: handle() on the platform fetch, the limiter on caches.default. Nothing injected.
+  const swap = (k, v) => { const d = Object.getOwnPropertyDescriptor(globalThis, k); Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true }); return () => d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k]; };
+  const realNow = Date.now, fcalls = [];
+  const REGJ = JSON.stringify({ statuses: { building: 'public home up' }, products: [{ slug: 'opencanon', name: 'OpenCanon', status: 'building', descEn: 'Desc EN', descZh: '中文描述' }] });
+  const cstore = new Map(), cacheStub = { match: async u => cstore.has(u) ? new Response(cstore.get(u)) : undefined, put: async (u, r) => { cstore.set(u, await r.text()); } };
+  const undo = [swap('fetch', async function () { fcalls.push([].slice.call(arguments)); return new Response(REGJ); }), swap('caches', { default: cacheStub })];
+  Date.now = () => 6e6; // a fixed clock: the shared window must not roll over mid-test
+  try {
+    const isoA = await loadFn('functions/_middleware.js'), isoB = await loadFn('functions/_middleware.js');
+    const post = (mod, ip, msg) => site(mod, '/mcp', { method: 'POST', headers: { 'cf-connecting-ip': ip }, body: JSON.stringify(Object.assign({ jsonrpc: '2.0', id: 1 }, msg)) });
+    pr = await post(isoA, '7.0.0.1', { method: 'tools/call', params: { name: 'get_product', arguments: { slug: 'opencanon' } } });
+    const pb = await pr.json();
+    ok(pr.status === 200 && pb.result.isError === false && pb.result.structuredContent.product.status === 'building' && pr.headers.get('x-opencanon-version') === 'abc123' && pr.headers.get('x-ratelimit-remaining') === '59', 'deployed chain: POST /mcp get_product → the live value, the commit and the remaining quota');
+    ok(fcalls.length === 1 && fcalls[0].length === 1 && fcalls[0][0] === C.SOURCES.registry.url, 'deployed chain: the platform fetch gets the URL only (Workers can refuse { cache })');
+    const ping0 = { method: 'ping' }, seen = [];
+    for (let i = 0; i < 59; i++) seen.push((await post(i % 2 ? isoA : isoB, '7.0.0.1', ping0)).status);
+    ok(seen.every(s => s === 200) && cstore.size === 1, 'deployed chain: 60 calls over two isolates pass, counted under one shared key');
+    const over = await post(isoB, '7.0.0.1', ping0);
+    ok(over.status === 429 && over.headers.get('retry-after') !== null, 'deployed chain: call 61 → 429 through caches.default, though neither isolate saw 60');
+    ok((await post(isoB, '7.0.0.2', ping0)).status === 200, 'deployed chain: another client is not affected');
+    const before = cstore.size;
+    await site(isoA, '/README.md', { headers: { 'cf-connecting-ip': '7.0.0.3' } });
+    ok(cstore.size === before, 'deployed chain: a 404 for an unpublished path does not spend a client\'s /mcp quota');
+  } finally { Date.now = realNow; undo.forEach(f => f()); }
+
+  // --- index.html's own script, run for real on a small DOM (test.js only greps its text) -----------------
+  const vm = require('vm');
+  const page = repoFile('index.html'), script = /<script src="\/v1\/canon\.js"><\/script>\s*<script>([\s\S]*?)<\/script>/.exec(page)[1];
+  const JMD = '# J\n\n## 2026-11-30 — Newest <b>one</b>\n\n## 2026-11-29 — Older\n';
+  const settle = () => new Promise(r => setTimeout(r, 20));
+  const openPage = (replies, noClient) => {
+    const el = attrs => ({ dataset: {}, hidden: false, disabled: false, textContent: '', attrs: Object.assign({}, attrs), on: {}, getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }, setAttribute(k, v) { this.attrs[k] = String(v); },
+      addEventListener(t, f) { this.on[t] = f; }, click() { this.on.click(); }, set innerHTML(v) { throw new Error('innerHTML used'); } });
+    const ids = {}; for (const m of page.matchAll(/\bid="([^"]+)"/g)) ids[m[1]] = el();
+    const all = {}; for (const a of ['data-i18n', 'data-lang']) all['[' + a + ']'] = [...page.matchAll(new RegExp('\\b' + a + '="([^"]+)"', 'g'))].map(m => el({ [a]: m[1] }));
+    const box = { setTimeout, clearTimeout, Promise, URL, document: { documentElement: { lang: 'en' }, getElementById: id => ids[id] || null, querySelectorAll: s => all[s] } };
+    box.window = box;
+    box.fetch = async u => { const r = replies[/products/.test(u) ? 'reg' : 'jou']; if (r instanceof Error) throw r; return { ok: typeof r === 'string', status: typeof r === 'string' ? 200 : r, text: async () => r }; };
+    vm.createContext(box);
+    if (!noClient) vm.runInContext(repoFile('v1/canon.js'), box);
+    vm.runInContext(script, box);
+    return { ids, box, lang: l => all['[data-lang]'].find(b => b.attrs['data-lang'] === l), i18n: k => all['[data-i18n]'].find(e => e.attrs['data-i18n'] === k).textContent };
+  };
+  const card = (g, c) => ({ s: g.ids[c + '-pill'].dataset.s, busy: g.ids[c === 'live' ? 'live' : 'reg'].attrs['aria-busy'], sk: !g.ids[c + '-sk'].hidden, body: !g.ids[c + '-body'].hidden, retry: !g.ids[c + '-retry'].hidden, val: g.ids[c + '-val'].textContent, meta: g.ids[c + '-meta'].textContent });
+  const shape = (x, s) => x.s === s && x.busy === String(s === 'loading') && x.sk === (s === 'loading') && x.body === (s !== 'loading') && x.retry === (s === 'error');
+  const replies = { jou: JMD, reg: REGJ };
+  let g = openPage(replies);
+  ok(shape(card(g, 'live'), 'loading') && shape(card(g, 'reg'), 'loading') && g.ids['reg-hero-t'].textContent === '' && !g.ids['reg-hero-sk'].hidden, 'page: before the reads answer → both cards and the hero show skeletons, no value');
+  await settle();
+  let lc = card(g, 'live'), rc = card(g, 'reg');
+  ok(shape(lc, 'live') && lc.val.includes('2026-11-30') && lc.val.includes('Newest <b>one</b>') && lc.meta.includes('dawnstudio.app/changelog.md'), 'page: the journal card shows the newest entry as plain text, and names its source');
+  ok(shape(rc, 'live') && rc.val.includes('Desc EN') && rc.meta.includes('public home up') && g.ids['reg-hero'].dataset.s === 'live' && g.ids['reg-hero-t'].textContent.length > 0 && g.ids['reg-hero-sk'].hidden, 'page: the status card and the hero show OpenCanon\'s own registry entry');
+  g.lang('zh').click();
+  ok(g.box.document.documentElement.lang === 'zh-Hant' && g.lang('zh').attrs['aria-pressed'] === 'true' && g.lang('en').attrs['aria-pressed'] === 'false' && card(g, 'reg').val.includes('中文描述') && !card(g, 'reg').val.includes('Desc EN') && g.i18n('statusH') === '狀態', 'page: 繁中 → lang attribute, pressed state, static text and the live registry text all switch');
+  g.lang('en').click();
+  ok(g.box.document.documentElement.lang === 'en' && card(g, 'reg').val.includes('Desc EN') && g.i18n('statusH') === 'Status', 'page: EN switches back');
+  // a value that was live must not survive a failed re-read
+  replies.jou = 503; g.ids['live-retry'].click();
+  ok(shape(card(g, 'live'), 'loading'), 'page: read again → back to the skeleton (no old value shown while reading)');
+  await settle(); lc = card(g, 'live');
+  ok(shape(lc, 'error') && lc.val.includes('HTTP 503') && !lc.val.includes('Newest') && lc.meta === '' && card(g, 'reg').s === 'live', 'page: a failed re-read → the error with a retry, no stale entry; the other card is untouched');
+  replies.jou = JMD; g.ids['live-retry'].click(); await settle();
+  ok(shape(card(g, 'live'), 'live'), 'page: the retry recovers once the source answers');
+  g = openPage({ jou: new Error('offline'), reg: REGJ.replace('"slug":"opencanon"', '"slug":"other"') }); await settle();
+  lc = card(g, 'live'); rc = card(g, 'reg');
+  ok(shape(lc, 'error') && lc.val.includes('offline'), 'page: no network → the error is shown');
+  ok(shape(rc, 'error') && !rc.val.includes('Desc EN') && rc.meta === '' && g.ids['reg-hero'].dataset.s === 'error', 'page: a registry without an OpenCanon entry → an error, never another product\'s status');
+  g = openPage(replies, true); await settle();
+  ok(['live', 'reg'].every(c => shape(card(g, c), 'error') && card(g, c).val.includes('canon.js did not load')), 'page: /v1/canon.js missing → both cards say so (no endless skeleton)');
   }
 
   fs.rmSync(dir, { recursive: true, force: true });
