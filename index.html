@@ -21,8 +21,12 @@
 <meta name="twitter:image" content="https://opencanon.dawnstudio.app/og.png">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon-192.png">
+<script data-dawn-theme="@dawn-studio/theme 0.3.0">try{var k="dawn-theme";var t=(localStorage.getItem(k));if(["dark","light"].indexOf(t)<0){t="dark";}var r=document.documentElement;r.setAttribute("data-theme",t);r.style.colorScheme=({"dark":"dark","light":"light"}[t]||"light");var m=document.querySelector("meta[name=\"theme-color\"]");if(m){var col=({"dark":"#0a0a0b","light":"#f6f1e6"}[t]||{"dark":"#0a0a0b","light":"#f6f1e6"}["dark"]);if(col)m.setAttribute("content",col);}var fav=({}[t]);if(fav){var l=document.querySelector("link[rel=\"icon\"]");if(l)l.setAttribute("href",fav);}}catch(e){}(()=>{var S=(e,t,r)=>()=>{if(r)throw r[0];try{return e&&(t=e(e=0)),t}catch(o){throw r=[o],o}};var T=(e,t)=>()=>{try{return t||e((t={exports:{}}).exports,t),t.exports}catch(r){throw t=0,r}};function h(e={}){let t=p,r=e.themes&&e.themes.length>0?e.themes:t.themes;return{storageKey:e.storageKey??t.storageKey,attribute:e.attribute??t.attribute,themes:r,defaultTheme:e.defaultTheme&&r.includes(e.defaultTheme)?e.defaultTheme:r[0]??t.defaultTheme,followSystem:e.followSystem??t.followSystem,colors:e.colors??t.colors,favicon:e.favicon??t.favicon,colorSchemes:e.colorSchemes??t.colorSchemes,themeColorSelector:e.themeColorSelector??t.themeColorSelector,faviconSelector:e.faviconSelector??t.faviconSelector,root:e.root??t.root,systemMap:{...t.systemMap,...e.systemMap},darkNamePattern:e.darkNamePattern??t.darkNamePattern,storage:e.storage??t.storage,onChange:e.onChange}}function u(e){let t=e.root;return typeof t=="function"?t():t??document.documentElement}function v(e){return e.storage??window.localStorage}function R(e,t=n,r){let o=t.length>0?t:n,s=r??o[0]??c;return e!=null&&o.includes(e)?e:s}function f(e,t=n){let r=Array.isArray(t)?t:t.themes??n,o=r.length>0?r:n;return o[(o.indexOf(e)+1)%o.length]}function O(e,t){let r=t.colorSchemes[e];return r||(t.darkNamePattern.lastIndex=0,t.darkNamePattern.test(e)?"dark":"light")}function g(e={}){let t=h(e);if(typeof document>"u")return t.defaultTheme;let r=null;try{r=u(t)}catch{}return R(r?.getAttribute(t.attribute),t.themes,t.defaultTheme)}function d(e,t={}){let r=h(t);try{let o=u(r);o&&(o.setAttribute(r.attribute,e),o.style.colorScheme=O(e,r));let s=r.colors[e]??r.colors[r.defaultTheme];s&&document.querySelector(r.themeColorSelector)?.setAttribute("content",s);let a=r.favicon?.[e];a&&document.querySelector(r.faviconSelector)?.setAttribute("href",a),v(r).setItem(r.storageKey,e);try{r.onChange?.(e)}catch{}}catch{}}var i,m,n,c,E,p,y=S(()=>{"use strict";i="dark",m="light",n=[i,m],c=i,E=Object.freeze({darkQuery:"(prefers-color-scheme: dark)",lightQuery:"(prefers-color-scheme: light)"}),p=Object.freeze({storageKey:"dawn-theme",attribute:"data-theme",themes:n,defaultTheme:c,followSystem:!1,colors:Object.freeze({dark:"#000000",light:"#ffffff"}),favicon:null,colorSchemes:Object.freeze({}),themeColorSelector:'meta[name="theme-color"]',faviconSelector:'link[rel="icon"]',root:null,systemMap:Object.freeze({dark:i,light:m}),darkNamePattern:/dark|oled|night|black/i,storage:null})});var k=T(()=>{y();var l={colors:{"dark":"#0a0a0b","light":"#f6f1e6"}};document.addEventListener("click",e=>{e.target.closest&&e.target.closest("[data-theme-toggle]")&&d(f(g(l),l),l)})});k();})();</script>
 <style>
 :root{--bg:#0a0a0b;--panel:#131315;--panel2:#17171a;--line:#26262b;--text:#f5f2ee;--muted:#a8a29b;--accent:#e8590c;--accent-soft:#ff8a3d;--radius:16px;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans TC","Noto Sans CJK TC",sans-serif;--serif:Georgia,"Times New Roman","Noto Serif TC","Noto Serif CJK TC",serif}
+:root{--ink-gold:#f2c14e;--edge-gold:#6b5a26;--ink-green:#5fd38a;--edge-green:#2c6b45;--fill-green:#11261a;--ink-red:#ff7a6b;--edge-red:#7a2e27;--fill-red:#2a1311;--panel2-2:#222227}
+[data-theme="light"]{--bg:#f6f1e6;--panel:#fbf8f1;--panel2:#efe8da;--line:#ddd3c1;--text:#120f0b;--muted:#5f574a;--accent-soft:#a44c00;--ink-gold:#816000;--edge-gold:#c6af6d;--ink-green:#00763e;--edge-green:#82c298;--fill-green:#cdf3db;--ink-red:#b8392f;--edge-red:#e59b91;--fill-red:#ffdfdc;--panel2-2:#efe8da}
+.btn-theme{display:inline-grid;vertical-align:middle;place-items:center;flex:none;width:44px;height:44px;padding:0;border:1px solid var(--line);border-radius:50%;background:var(--panel2);color:inherit;cursor:pointer}.btn-theme svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.btn-theme:focus-visible{outline:2px solid currentColor;outline-offset:2px}.btn-theme .moon,[data-theme="light"] .btn-theme .sun{display:none}[data-theme="light"] .btn-theme .moon{display:block}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.55}
 .wrap{max-width:720px;margin:0 auto;padding:0 20px;min-width:0}
@@ -45,13 +49,13 @@ h2{font-family:var(--serif);font-size:1.5rem;margin:0 0 14px}
 .live-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
 .pill{display:inline-flex;align-items:center;gap:8px;border-radius:999px;padding:4px 12px;font-size:.82rem;border:1px solid}
 .pill::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
-.pill[data-s="loading"]{color:#f2c14e;border-color:#6b5a26;border-style:dashed}
+.pill[data-s="loading"]{color:var(--ink-gold);border-color:var(--edge-gold);border-style:dashed}
 .pill[data-s="loading"]::before{animation:oc-pulse 1.2s ease-in-out infinite}
-.pill[data-s="live"]{color:#5fd38a;border-color:#2c6b45;background:#11261a}
-.pill[data-s="error"]{color:#ff7a6b;border-color:#7a2e27;background:#2a1311}
+.pill[data-s="live"]{color:var(--ink-green);border-color:var(--edge-green);background:var(--fill-green)}
+.pill[data-s="error"]{color:var(--ink-red);border-color:var(--edge-red);background:var(--fill-red)}
 .live-val{font-family:var(--serif);font-size:1.15rem;line-height:1.5;margin:0 0 10px;overflow-wrap:anywhere}
 .live-meta{color:var(--muted);font-size:.9rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.sk{display:grid;gap:10px}.sk span{display:block;height:14px;border-radius:7px;background:linear-gradient(90deg,var(--panel2) 0%,#222227 50%,var(--panel2) 100%);background-size:200% 100%;animation:oc-shimmer 1.4s linear infinite}
+.sk{display:grid;gap:10px}.sk span{display:block;height:14px;border-radius:7px;background:linear-gradient(90deg,var(--panel2) 0%,var(--panel2-2) 50%,var(--panel2) 100%);background-size:200% 100%;animation:oc-shimmer 1.4s linear infinite}
 .sk .a{width:85%;height:20px}.sk .b{width:60%}.sk .c{width:40%}
 .btn{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:999px;padding:6px 14px;font:inherit;font-size:.85rem;cursor:pointer}
 .btn:hover{border-color:var(--accent)}
@@ -60,8 +64,8 @@ h2{font-family:var(--serif);font-size:1.5rem;margin:0 0 14px}
 @keyframes oc-shimmer{to{background-position:-200% 0}}@keyframes oc-pulse{50%{opacity:.35}}
 @media (prefers-reduced-motion:reduce){.sk span,.pill[data-s="loading"]::before{animation:none}}
 .status[data-s="loading"]{border-style:dashed}
-.status[data-s="error"]{color:#ff7a6b;border-color:#7a2e27}
-.sk-in{display:inline-block;vertical-align:middle;width:220px;max-width:60vw;height:12px;border-radius:6px;background:linear-gradient(90deg,var(--panel2) 0%,#222227 50%,var(--panel2) 100%);background-size:200% 100%;animation:oc-shimmer 1.4s linear infinite}
+.status[data-s="error"]{color:var(--ink-red);border-color:var(--edge-red)}
+.sk-in{display:inline-block;vertical-align:middle;width:220px;max-width:60vw;height:12px;border-radius:6px;background:linear-gradient(90deg,var(--panel2) 0%,var(--panel2-2) 50%,var(--panel2) 100%);background-size:200% 100%;animation:oc-shimmer 1.4s linear infinite}
 .reg{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:16px}
 @media (prefers-reduced-motion:reduce){.sk-in{animation:none}}
 [hidden]{display:none!important}
@@ -96,10 +100,10 @@ footer.dawn-footer[data-dawn-chrome]{margin-top:48px;padding-top:26px;padding-bo
 </head>
 <body id="top">
 <!--dawn-chrome:header-->
-<header class="dawn-header" data-dawn-chrome="header" style="--dawn-accent:#ff8a3d;--dawn-max:680px;--dawn-line:var(--line)">
+<header class="dawn-header" data-dawn-chrome="header" style="--dawn-accent:var(--accent-soft);--dawn-max:680px;--dawn-line:var(--line)">
   <div class="dawn-header__inner">
     <a class="dawn-header__brand" href="/" aria-label="OpenCanon home"><img src="/icon-192.png" alt="" width="40" height="40"><span>OpenCanon</span> <span data-i18n="hall">· Dawn Studio</span></a>
-    <div class="dawn-header__actions"><div class="lang-switch" role="group" aria-label="Language"><button type="button" data-lang="en" aria-pressed="true">EN</button><button type="button" data-lang="zh" aria-pressed="false">繁中</button></div></div>
+    <div class="dawn-header__actions"><div class="lang-switch" role="group" aria-label="Language"><button type="button" data-lang="en" aria-pressed="true">EN</button><button type="button" data-lang="zh" aria-pressed="false">繁中</button></div><button class="btn-theme" type="button" data-theme-toggle aria-label="Light or dark theme 切換深淺色"><svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></svg><svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg></button></div>
   </div>
 </header>
 <!--/dawn-chrome:header-->
@@ -117,7 +121,7 @@ footer.dawn-footer[data-dawn-chrome]{margin-top:48px;padding-top:26px;padding-bo
   <section id="canon-live"><h2 data-i18n="liveH">Live from the canon</h2><div class="card" id="live" aria-live="polite" aria-busy="true"><div class="live-head"><span class="pill" id="live-pill" data-s="loading">Reading</span><button type="button" class="btn" id="live-retry" hidden data-i18n="retry">Read again</button></div><div class="sk" id="live-sk" aria-hidden="true"><span class="a"></span><span class="b"></span><span class="c"></span></div><div id="live-body" hidden><p class="live-val" id="live-val"></p><p class="live-meta" id="live-meta"></p></div></div></section>
 </main>
 <!--dawn-chrome:footer-->
-<footer class="dawn-footer" data-dawn-chrome="footer" style="--dawn-accent:#ff8a3d;--dawn-max:680px;--dawn-line:var(--line)">
+<footer class="dawn-footer" data-dawn-chrome="footer" style="--dawn-accent:var(--accent-soft);--dawn-max:680px;--dawn-line:var(--line)">
   <div class="dawn-footer__inner">
     <p class="dawn-footer__product"><strong>OpenCanon</strong> · a Dawn Studio product</p>
     <nav class="dawn-footer__links" aria-label="OpenCanon"><a href="https://dawnstudio.app/examples">Examples</a><a href="https://dawnstudio.app/canon">Canon</a></nav>
