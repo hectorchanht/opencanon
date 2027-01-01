@@ -10,6 +10,7 @@
     "/favicon.svg",
     "/icon-192.png",
     "/og.png",
+    "/sw.js",
     "/v1/*"
   ]
 }

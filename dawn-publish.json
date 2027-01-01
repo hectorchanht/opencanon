@@ -6,5 +6,6 @@
     "/mcp/"
   ],
   "private": [],
-  "public": {}
+  "public": {},
+  "offline": true
 }
