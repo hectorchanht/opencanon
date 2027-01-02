@@ -3,6 +3,7 @@
 // Added by the 2026-12-07 coverage burn: inboxEntry / ledgerIndex (the promote lookups), the capture gate's
 // target refusals + stale-token refusal + append-without-trailing-newline, shq / gitRoot, check200.
 // 2026-12-08 burn: MCP protocol edges (mcpOne / handle), serveStdio framing + order + batches, propose_capture gating, loadLocal shapes.
+// 2027-01-01 burn: the offline list and install manifest, the inline theme script and both palettes, the language hop.
 // 2026-12-28 burn: the publish allowlist and the deployed Pages chain (functions/), index.html's own script run on a small DOM.
 // 2026-12-14 burn: ratelimit units (clientKey, tooMany, sharedHit, layer min, sweep), promote formatters, distill/dedupeKey/enrich.
 // 2026-12-21 burn: strict-parser refusals, journalCheck, the python apply step, inbox review, the capture repo guard.
@@ -672,6 +673,88 @@ const item = (hash, extra) => JSON.stringify(Object.assign({ at: '2026-12-01T00:
   ok(shape(rc, 'error') && !rc.val.includes('Desc EN') && rc.meta === '' && g.ids['reg-hero'].dataset.s === 'error', 'page: a registry without an OpenCanon entry → an error, never another product\'s status');
   g = openPage(replies, true); await settle();
   ok(['live', 'reg'].every(c => shape(card(g, c), 'error') && card(g, c).val.includes('canon.js did not load')), 'page: /v1/canon.js missing → both cards say so (no endless skeleton)');
+
+  // === 2027-01-01 burn: offline list + install manifest, the theme switch, the language hop (all new on 2026-12-29+) ===
+  const ORIGIN = 'https://opencanon.dawnstudio.app';
+  const exists = f => tracked.includes(f);
+  const fileOf = p => (p === '/' ? 'index.html' : p.slice(1));
+  const png = f => { const b = fs.readFileSync(path.join(__dirname, f)); return { sig: b.toString('latin1', 1, 4), w: b.readUInt32BE(16), h: b.readUInt32BE(20), colour: b[25] }; };
+
+  // sw.js, executed: one missing or blocked path in this list and the whole offline install can fail, silently.
+  const runSw = () => { const self = {}, imported = []; vm.runInNewContext(repoFile('sw.js'), { self, importScripts: (...u) => imported.push({ u, list: self.DAWN_OFFLINE && self.DAWN_OFFLINE.length }) }); return { list: [...self.DAWN_OFFLINE], imported }; };
+  const sw = runSw(), own = sw.list.filter(u => u.startsWith('/'));
+  ok(sw.imported.length === 1 && sw.imported[0].u.join() === 'https://dawnstudio.app/lib/dawn-offline/v1/dawn-offline-sw.js' && sw.imported[0].list === sw.list.length, 'offline: sw.js sets its list before it imports the shared worker (the worker reads it on load)');
+  ok(new Set(sw.list).size === sw.list.length && sw.list.every(u => u.startsWith('/') || u.startsWith('https://dawnstudio.app/lib/')), 'offline: no duplicate; every entry is ours or the shared Dawn lib');
+  ok(own.length > 5 && own.every(u => exists(fileOf(u))), 'offline: every own entry is a tracked file — missing: ' + own.filter(u => !exists(fileOf(u))).join(', '));
+  ok(own.every(mwMod.isPublic), 'offline: every own entry is published (a 404 would break the install) — blocked: ' + own.filter(u => !mwMod.isPublic(u)).join(', '));
+  ok(mwMod.isPublic('/sw.js') && mwMod.isPublic('/site.webmanifest'), 'offline: sw.js and the manifest are published');
+  const loads = [...page.matchAll(/<script[^>]*\bsrc="([^"]+)"/g), ...page.matchAll(/<link rel="(?:icon|apple-touch-icon|manifest|stylesheet)"[^>]*\bhref="([^"]+)"/g), ...page.matchAll(/<img[^>]*\bsrc="([^"]+)"/g)].map(x => x[1]);
+  const registers = 'https://dawnstudio.app/lib/dawn-offline/v1/dawn-offline.js';
+  ok(loads.includes('/v1/canon.js') && loads.includes(registers), 'offline: the page loads the client and the script that registers sw.js');
+  ok(sw.list.includes('/') && loads.every(u => sw.list.includes(u)), 'offline: the page and everything it loads is saved — not saved: ' + loads.filter(u => !sw.list.includes(u)).join(', '));
+  ok(!sw.list.some(u => /mcp|products\.json|changelog/.test(u)), 'offline: no live canon source is on the saved list (a saved value would be shown as live)');
+
+  // site.webmanifest: what the browser needs before it offers an install.
+  const man = JSON.parse(repoFile('site.webmanifest'));
+  ok(man.name === 'OpenCanon' && man.short_name && man.start_url === '/' && man.scope === '/' && man.id === '/' && man.display === 'standalone', 'manifest: name, start page, scope and standalone display');
+  for (const i of man.icons) {
+    const im = exists(i.src.slice(1)) ? png(i.src.slice(1)) : {};
+    ok(im.sig === 'PNG' && im.w + 'x' + im.h === i.sizes && i.type === 'image/png' && mwMod.isPublic(i.src) && sw.list.includes(i.src), 'manifest: ' + i.src + ' is a real ' + i.sizes + ' PNG, published and saved offline');
+  }
+  const anyIcon = size => man.icons.some(i => i.sizes === size && !/maskable/.test(i.purpose || ''));
+  ok(anyIcon('192x192') && anyIcon('512x512') && man.icons.some(i => i.purpose === 'maskable'), 'manifest: 192 and 512 plain icons (install needs both) and a maskable one');
+  const metaColor = /<meta name="theme-color" content="([^"]+)"/.exec(page)[1];
+  ok(man.theme_color === metaColor && man.background_color === metaColor, 'manifest: colours match the page\'s theme-color');
+
+  // The inline theme script, run as the page runs it: first paint, then clicks.
+  const themeJs = /<script data-dawn-theme="[^"]*">([\s\S]*?)<\/script>/.exec(page)[1];
+  const openTheme = (saved, blocked) => {
+    const store = new Map(saved === undefined ? [] : [['dawn-theme', saved]]), attrs = {}, meta = { content: metaColor }, on = {};
+    const root = { style: {}, getAttribute: k => (k in attrs ? attrs[k] : null), setAttribute: (k, v) => { attrs[k] = v; } };
+    const deny = () => { throw new Error('storage blocked'); };
+    const box = { localStorage: blocked ? { getItem: deny, setItem: deny } : { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, v) },
+      document: { documentElement: root, querySelector: s => (/theme-color/.test(s) ? { setAttribute: (k, v) => { meta[k] = v; } } : null), addEventListener: (t, f) => { on[t] = f; } } };
+    box.window = box;
+    vm.runInNewContext(themeJs, box);
+    return { now: () => [attrs['data-theme'], root.style.colorScheme, meta.content, store.get('dawn-theme')].join(), click: hit => on.click({ target: { closest: s => (hit && s === '[data-theme-toggle]' ? {} : null) } }), attrs };
+  };
+  const DARK = 'dark,dark,#0a0a0b', LIGHT = 'light,light,#f6f1e6';
+  ok(openTheme().now() === DARK + ',' && openTheme('light').now() === LIGHT + ',light' && openTheme('dark').now() === DARK + ',dark', 'theme: first visit is dark; a saved choice is applied before paint (attribute, color-scheme, browser bar)');
+  ok(openTheme('purple').now() === DARK + ',purple', 'theme: an unknown saved value → dark');
+  let th = openTheme();
+  th.click(false);
+  ok(th.now() === DARK + ',', 'theme: a click elsewhere changes nothing');
+  th.click(true); const lit = th.now(); th.click(true);
+  ok(lit === LIGHT + ',light' && th.now() === DARK + ',dark', 'theme: the button switches to light and back, and saves each choice');
+  th = openTheme(undefined, true); th.click(true);
+  ok(th.attrs['data-theme'] === 'light', 'theme: with storage blocked the page still opens and the button still works');
+  ok((page.match(/<button[^>]*\bdata-theme-toggle\b/g) || []).length === 1 && page.indexOf('data-dawn-theme') < page.indexOf('<style>'), 'theme: one toggle button; the script runs before the styles (no flash of the other theme)');
+
+  // Both palettes, by WCAG contrast on the surfaces they are really used on.
+  const css = /<style>([\s\S]*?)<\/style>/.exec(page)[1];
+  const vars = re => Object.fromEntries([...css.matchAll(re)].flatMap(b => [...b[1].matchAll(/(--[\w-]+):(#[0-9a-f]{6})\b/gi)].map(v => [v[1], v[2]])));
+  const darkVars = vars(/^:root\{([^}]*)\}/gm), palettes = { dark: darkVars, light: Object.assign({}, darkVars, vars(/^\[data-theme="light"\]\{([^}]*)\}/gm)) };
+  const lum = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255).map(c => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)).reduce((a, c, i) => a + c * [0.2126, 0.7152, 0.0722][i], 0);
+  const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+  ok(palettes.light['--bg'] === '#f6f1e6' && palettes.dark['--bg'] === metaColor && Math.round(contrast('#000000', '#ffffff')) === 21, 'theme: both palettes are read from the page');
+  const PAIRS = [['--text', '--bg'], ['--text', '--panel'], ['--text', '--panel2'], ['--muted', '--bg'], ['--muted', '--panel'], ['--accent-soft', '--bg'], ['--ink-gold', '--panel'], ['--ink-green', '--fill-green'], ['--ink-red', '--fill-red'], ['--ink-red', '--panel']];
+  for (const [name, pal] of Object.entries(palettes)) {
+    const low = PAIRS.filter(([a, b]) => !(pal[a] && pal[b] && contrast(pal[a], pal[b]) >= 4.5));
+    ok(low.length === 0, 'theme: ' + name + ' text is readable (≥ 4.5:1) — too low: ' + low.map(([a, b]) => a + ' on ' + b).join(', '));
+  }
+
+  // The language hop: the shared dawn-lang.js presses the page's own button, so the tag and the buttons must agree.
+  const langTag = /<script src="https:\/\/dawnstudio\.app\/lib\/dawn-lang\/v1\/dawn-lang\.js"([^>]*)><\/script>/.exec(page);
+  const langAttr = k => (new RegExp('\\b' + k + '="([^"]*)"').exec(langTag[1]) || [])[1];
+  ok(langTag && !/\b(defer|async)\b/.test(langTag[1]) && langTag.index < page.indexOf('<script src="/v1/canon.js">'), 'language: dawn-lang.js runs before the page\'s own script (no defer or async)');
+  ok(langAttr('data-langs') === 'en,zh' && langAttr('data-click') === "button[data-lang='{lang}']", 'language: the tag lists en and zh and names the page\'s own buttons');
+  const buttons = [...page.matchAll(/<button\b[^>]*\bdata-lang="([^"]+)"/g)].map(x => x[1]);
+  ok(buttons.join() === langAttr('data-langs'), 'language: exactly one real button per listed language');
+  const hop = openPage(replies);
+  hop.lang('zh').click(); // dawn-lang presses it right after load, before the reads answer
+  ok(hop.box.document.documentElement.lang === 'zh-Hant' && shape(card(hop, 'reg'), 'loading'), 'language: pressed while loading → zh-Hant (the code dawn-lang reads back), the skeleton stays');
+  await settle();
+  ok(card(hop, 'reg').val.includes('中文描述') && shape(card(hop, 'live'), 'live'), 'language: the reads that answer later are shown in the chosen language');
   }
 
   fs.rmSync(dir, { recursive: true, force: true });
